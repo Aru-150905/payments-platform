@@ -213,11 +213,77 @@ $("#form-account").addEventListener("submit", async (e) => {
         allow_negative: $("#acc-negative").checked,
       },
     });
+
+    const daily = $("#acc-daily-limit").value;
+    const monthly = $("#acc-monthly-limit").value;
+    if (daily || monthly) {
+      await api("PUT", `/accounts/${account.id}/limit`, {
+        body: {
+          daily_limit_minor: daily ? Number(daily) : null,
+          monthly_limit_minor: monthly ? Number(monthly) : null,
+        },
+      });
+    }
+
     toast("Account created", "success");
     $("#form-account").reset();
     $("#acc-name").value = "wallet";
     $("#acc-currency").value = "INR";
     await loadAccounts();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+// ============================================================================
+// SPENDING LIMITS
+// ============================================================================
+
+async function loadLimit() {
+  const accountId = $("#limit-account").value;
+  if (!accountId) { toast("Create a cash account first", "error"); return; }
+  const limit = await api("GET", `/accounts/${accountId}/limit`);
+  $("#limit-daily").value = limit.daily_limit_minor ?? "";
+  $("#limit-monthly").value = limit.monthly_limit_minor ?? "";
+  renderLimitStats(limit);
+}
+
+function renderLimitStats(limit) {
+  const pct = (spent, cap) => (cap ? Math.min(100, Math.round((spent / cap) * 100)) : null);
+  const stat = (label, spent, cap) => {
+    const p = pct(spent, cap);
+    const value = cap != null
+      ? `${money(spent)} / ${money(cap)}${p != null ? ` (${p}%)` : ""}`
+      : `${money(spent)} spent — no limit`;
+    return `<div class="stat"><div class="label">${label}</div><div class="value ${p != null && p >= 100 ? "neg" : ""}">${value}</div></div>`;
+  };
+  $("#limit-stats").innerHTML =
+    stat("Today", limit.spent_today_minor, limit.daily_limit_minor) +
+    stat("This month", limit.spent_this_month_minor, limit.monthly_limit_minor);
+}
+
+$("#btn-load-limit").addEventListener("click", async () => {
+  try {
+    await loadLimit();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+$("#btn-save-limit").addEventListener("click", async () => {
+  const accountId = $("#limit-account").value;
+  if (!accountId) { toast("Create a cash account first", "error"); return; }
+  try {
+    const daily = $("#limit-daily").value;
+    const monthly = $("#limit-monthly").value;
+    const limit = await api("PUT", `/accounts/${accountId}/limit`, {
+      body: {
+        daily_limit_minor: daily ? Number(daily) : null,
+        monthly_limit_minor: monthly ? Number(monthly) : null,
+      },
+    });
+    renderLimitStats(limit);
+    toast("Limit saved", "success");
   } catch (err) {
     toast(err.message, "error");
   }

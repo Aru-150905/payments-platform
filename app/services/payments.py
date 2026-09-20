@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import Account, OutboxEvent, Payment, PaymentStatus
 from app.domain.state_machine import assert_can_transition
 from app.events.topics import PAYMENT_EVENTS
-from app.services import ledger
+from app.services import ledger, limits
 from app.services.ledger import Posting
 
 CLEARING_OWNER = "platform"
@@ -116,6 +116,13 @@ async def create_and_authorize(
     ).scalar_one_or_none()
     if existing is not None:
         return existing
+
+    # Checked before anything is added to the session: a limit rejection
+    # should cost nothing — no row written, nothing to roll back — the same
+    # reasoning app/api/routes.py's PaymentIn validator uses for rejecting a
+    # same-account payment before it ever reaches the database. See
+    # docs/adr/0013-spending-limits.md.
+    await limits.check_limit(session, account_id=payer_account_id, amount_minor=amount_minor)
 
     payment = Payment(
         idempotency_key=idempotency_key,

@@ -12,7 +12,7 @@ from app.api.auth import require_api_key
 from app.db.base import get_session
 from app.db.models import Account, AccountType, Balance, Payment
 from app.domain.state_machine import IllegalTransition
-from app.services import ledger, payments
+from app.services import ledger, limits, payments
 
 # Applied to every route below, not per-endpoint — see ADR 0007 Decision 4.
 # /health/* and /metrics are defined directly on `app` in main.py, outside
@@ -161,6 +161,51 @@ async def get_balance(account_id: uuid.UUID, session: AsyncSession = Depends(get
 
 
 # --------------------------------------------------------------------------
+# spending limits — see docs/adr/0013-spending-limits.md
+# --------------------------------------------------------------------------
+
+class AccountLimitIn(BaseModel):
+    # Both optional and both nullable: send neither to clear the limit
+    # entirely (see app/services/limits.py's set_limit()), send one to cap
+    # only that window.
+    daily_limit_minor: int | None = Field(default=None, gt=0)
+    monthly_limit_minor: int | None = Field(default=None, gt=0)
+
+
+class AccountLimitOut(BaseModel):
+    account_id: uuid.UUID
+    daily_limit_minor: int | None
+    monthly_limit_minor: int | None
+    spent_today_minor: int
+    spent_this_month_minor: int
+
+
+@router.put("/accounts/{account_id}/limit", response_model=AccountLimitOut)
+async def set_account_limit(
+    account_id: uuid.UUID, body: AccountLimitIn, session: AsyncSession = Depends(get_session)
+):
+    async with session.begin():
+        await limits.set_limit(
+            session, account_id=account_id,
+            daily_limit_minor=body.daily_limit_minor,
+            monthly_limit_minor=body.monthly_limit_minor,
+        )
+    return await get_account_limit(account_id, session)
+
+
+@router.get("/accounts/{account_id}/limit", response_model=AccountLimitOut)
+async def get_account_limit(account_id: uuid.UUID, session: AsyncSession = Depends(get_session)):
+    account_limit, spent_today, spent_month = await limits.get_limit_status(session, account_id)
+    return AccountLimitOut(
+        account_id=account_id,
+        daily_limit_minor=account_limit.daily_limit_minor if account_limit else None,
+        monthly_limit_minor=account_limit.monthly_limit_minor if account_limit else None,
+        spent_today_minor=spent_today,
+        spent_this_month_minor=spent_month,
+    )
+
+
+# --------------------------------------------------------------------------
 # payments
 # --------------------------------------------------------------------------
 
@@ -198,8 +243,11 @@ async def create_payment(
             )
         ).scalar_one()
         return PaymentOut.of(existing)
-    except ledger.InsufficientFunds as exc:
-        # 422, not 500. The request was well-formed; the world said no.
+    except (ledger.InsufficientFunds, limits.SpendingLimitExceeded) as exc:
+        # 422, not 500. The request was well-formed; the world said no —
+        # same status code for "not enough money" and "over your own spend
+        # cap," since a caller should treat both identically: retry isn't
+        # the fix, a different amount or account is.
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     except (ledger.LedgerError, payments.PaymentError) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc

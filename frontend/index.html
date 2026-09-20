@@ -70,6 +70,16 @@
               <input type="checkbox" id="acc-negative" />
               <label for="acc-negative">Allow negative balance</label>
             </div>
+            <div class="row">
+              <div class="field">
+                <label for="acc-daily-limit">Daily limit (minor units, optional)</label>
+                <input type="number" id="acc-daily-limit" min="1" placeholder="no limit" />
+              </div>
+              <div class="field">
+                <label for="acc-monthly-limit">Monthly limit (optional)</label>
+                <input type="number" id="acc-monthly-limit" min="1" placeholder="no limit" />
+              </div>
+            </div>
             <button class="btn" type="submit">Create account</button>
           </form>
         </div>
@@ -87,6 +97,31 @@
             </table>
           </div>
         </div>
+      </div>
+
+      <div class="card">
+        <h2>Spending limit</h2>
+        <p class="hint">
+          An optional cap checked before a payment is even authorized — see
+          app/services/limits.py. No limit set means no cap.
+        </p>
+        <div class="row" style="align-items:flex-end">
+          <div class="field" style="flex:2">
+            <label for="limit-account">Account</label>
+            <select id="limit-account"></select>
+          </div>
+          <div class="field">
+            <label for="limit-daily">Daily limit</label>
+            <input type="number" id="limit-daily" min="1" placeholder="no limit" />
+          </div>
+          <div class="field">
+            <label for="limit-monthly">Monthly limit</label>
+            <input type="number" id="limit-monthly" min="1" placeholder="no limit" />
+          </div>
+          <button class="btn secondary" id="btn-load-limit" type="button">Load</button>
+          <button class="btn" id="btn-save-limit" type="button">Save</button>
+        </div>
+        <div class="stat-row" id="limit-stats"></div>
       </div>
     </section>
 
