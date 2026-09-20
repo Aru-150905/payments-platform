@@ -1,0 +1,122 @@
+"""
+Bill splitting orchestration. See docs/adr/0012-bill-splitting.md.
+
+A BillSplit + its BillShares are pure bookkeeping — "who owes what" — with
+no ledger transaction behind them (nothing moved money when the split was
+recorded; the payer already paid the restaurant out of pocket). A share only
+becomes real money movement when it's settled, and settlement is just an
+ordinary Payment. See settle_share() below.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import BillShare, BillShareStatus, BillSplit
+from app.services import payments
+
+
+class BillSplitError(Exception):
+    pass
+
+
+async def create_bill_split(
+    session: AsyncSession,
+    *,
+    idempotency_key: str,
+    payer_account_id: uuid.UUID,
+    description: str,
+    total_minor: int,
+    currency: str,
+    shares: dict[uuid.UUID, int],
+) -> BillSplit:
+    """
+    `shares` must sum to exactly total_minor — the same "postings sum to
+    zero" discipline app/services/ledger.py enforces for money, applied here
+    to who-owes-what instead. Caught here, at the boundary, rather than left
+    to silently produce a split where the pieces don't add up to the whole.
+    """
+    existing = (
+        await session.execute(
+            select(BillSplit).where(BillSplit.idempotency_key == idempotency_key)
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
+
+    if not shares:
+        raise BillSplitError("a bill split needs at least one share")
+    if any(minor <= 0 for minor in shares.values()):
+        raise BillSplitError("every share must be a positive amount")
+    total_shares = sum(shares.values())
+    if total_shares != total_minor:
+        raise BillSplitError(
+            f"shares sum to {total_shares}, but the bill total is {total_minor}"
+        )
+
+    split = BillSplit(
+        idempotency_key=idempotency_key,
+        payer_account_id=payer_account_id,
+        description=description,
+        total_minor=total_minor,
+        currency=currency,
+    )
+    session.add(split)
+    await session.flush()
+
+    for account_id, minor in shares.items():
+        status = BillShareStatus.OWED
+        settled_payment_id = None
+        # The payer's own slice of their own bill is trivially settled —
+        # there is no one for them to pay, and no Payment should ever exist
+        # from an account to itself (ck_payment_distinct_accounts).
+        if account_id == payer_account_id:
+            status = BillShareStatus.SETTLED
+        session.add(
+            BillShare(
+                bill_split_id=split.id, account_id=account_id, share_minor=minor,
+                status=status, settled_payment_id=settled_payment_id,
+            )
+        )
+
+    await session.flush()
+    return split
+
+
+async def settle_share(
+    session: AsyncSession, *, share_id: uuid.UUID, idempotency_key: str
+) -> BillShare:
+    """
+    Settling a share is an ordinary payment from the ower to the split's
+    payer — same idempotency machinery, same ledger invariants, same
+    authorize+capture flow as any other payment in this system. Nothing
+    bill-split-specific happens to the ledger at all.
+    """
+    share = (
+        await session.execute(select(BillShare).where(BillShare.id == share_id).with_for_update())
+    ).scalar_one_or_none()
+    if share is None:
+        raise BillSplitError(f"share {share_id} not found")
+    if share.status == BillShareStatus.SETTLED:
+        return share
+
+    split = await session.get(BillSplit, share.bill_split_id)
+    if split is None:
+        raise BillSplitError(f"bill split {share.bill_split_id} not found")
+
+    payment = await payments.create_and_authorize(
+        session,
+        idempotency_key=idempotency_key,
+        payer_account_id=share.account_id,
+        payee_account_id=split.payer_account_id,
+        amount_minor=share.share_minor,
+        currency=split.currency,
+    )
+    await payments.capture(session, payment.id)
+
+    share.status = BillShareStatus.SETTLED
+    share.settled_payment_id = payment.id
+    return share
