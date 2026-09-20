@@ -143,6 +143,24 @@ For operations, see the [runbook](docs/runbook.md).
 5. Creating a payment or an order is idempotent, enforced by a unique index,
    not by an application-level "check then insert".
 
+## Beyond the roadmap
+
+Four features added outside the M1-M7 plan, each with its own ADR and its
+own migration — none of them change a CLAUDE.md invariant, and all reuse the
+existing ledger/payment/outbox machinery rather than inventing new ones:
+
+| Feature | What it is | Run it | ADR |
+|---|---|---|---|
+| Fraud review | A consumer scores every authorized payment (velocity, amount-vs-history, rapid authorize/void) and holds suspicious ones for human approve/block | `make fraud` | [0010](docs/adr/0010-fraud-detection.md) |
+| Recurring payments | `POST /subscriptions` + a scheduler that charges due cycles, pausing after repeated failures | `make scheduler` | [0011](docs/adr/0011-recurring-payments.md) |
+| Bill splitting | Record a shared expense, get a free rule-based split suggestion from a text description, settle each share as an ordinary payment | no extra process — API only | [0012](docs/adr/0012-bill-splitting.md) |
+| Spending limits | Optional daily/monthly caps per account, checked before a payment ever reaches the ledger | no extra process — API only | [0013](docs/adr/0013-spending-limits.md) |
+
+All four are exercised in the local console (`make web`) under their own
+tabs, and covered by fast, infra-free unit tests
+(`tests/test_fraud.py`, `tests/test_subscriptions.py`,
+`tests/test_bill_split_ai.py`, `tests/test_limits.py`).
+
 ## Known gaps
 
 - **Failed events are logged and skipped.** Retries and the dead-letter queue
