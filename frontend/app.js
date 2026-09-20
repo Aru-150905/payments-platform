@@ -192,19 +192,24 @@ function fillAccountDropdowns() {
   const cashOnly = accounts.filter((a) => !isPositionAccount(a));
   const opt = (a) => `<option value="${a.id}">${a.owner_id} — ${a.name} (${a.currency}) — ${shortId(a.id)}</option>`;
 
-  for (const sel of [$("#pay-payer"), $("#pay-payee"), $("#order-account")]) {
+  for (const sel of [
+    $("#pay-payer"), $("#pay-payee"), $("#order-account"),
+    $("#sub-payer"), $("#sub-payee"), $("#split-payer"), $("#limit-account"),
+  ]) {
     const prev = sel.value;
     sel.innerHTML = cashOnly.length
       ? cashOnly.map(opt).join("")
       : `<option value="">No cash accounts yet</option>`;
     if (cashOnly.some((a) => a.id === prev)) sel.value = prev;
   }
+
+  renderSplitParticipants(cashOnly);
 }
 
 $("#form-account").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
-    await api("POST", "/accounts", {
+    const account = await api("POST", "/accounts", {
       body: {
         owner_id: $("#acc-owner").value.trim(),
         name: $("#acc-name").value.trim(),
@@ -548,6 +553,325 @@ $("#form-order").addEventListener("submit", async (e) => {
   }
 });
 
+// ============================================================================
+// FRAUD REVIEW
+// ============================================================================
+
+let flags = [];
+
+async function loadFraud() {
+  const flagStatus = $("#fraud-filter").value;
+  flags = await api("GET", "/fraud/flags", { query: { flag_status: flagStatus } });
+  renderFraud();
+}
+
+function renderFraud() {
+  $("#fraud-count").textContent = flags.length;
+  const body = $("#fraud-body");
+  if (!flags.length) {
+    body.innerHTML = `<tr class="empty-row"><td colspan="6">No flagged payments</td></tr>`;
+    return;
+  }
+  body.innerHTML = flags.map((f) => `
+    <tr>
+      <td><span class="badge warn">${f.reason.replace(/_/g, " ")}</span></td>
+      <td>${f.detail}</td>
+      <td class="num">${money(f.amount_minor)} ${f.currency}</td>
+      <td>${badge(f.payment_status)}</td>
+      <td>${badge(f.status)}</td>
+      <td>
+        ${f.status === "pending" ? `
+          <button class="btn small" data-approve="${f.id}">Approve</button>
+          <button class="btn small danger-outline" data-block="${f.id}">Block</button>
+        ` : ""}
+      </td>
+    </tr>
+  `).join("");
+}
+
+$("#fraud-filter").addEventListener("change", () => loadFraud().catch((err) => toast(err.message, "error")));
+
+$("#fraud-body").addEventListener("click", async (e) => {
+  const approve = e.target.dataset.approve;
+  const block = e.target.dataset.block;
+  try {
+    if (approve) {
+      await api("POST", `/fraud/flags/${approve}/approve`);
+      toast("Flag approved", "success");
+    } else if (block) {
+      await api("POST", `/fraud/flags/${block}/block`);
+      toast("Payment voided, flag blocked", "success");
+    } else {
+      return;
+    }
+    await loadFraud();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+// ============================================================================
+// SUBSCRIPTIONS
+// ============================================================================
+
+let subscriptions = [];
+
+const SUB_INTERVAL_LABEL = {
+  30: "30s", 300: "5m", 86400: "1 day", 604800: "7 days", 2592000: "30 days",
+};
+
+function intervalLabel(seconds) {
+  return SUB_INTERVAL_LABEL[seconds] || `${seconds}s`;
+}
+
+async function loadSubscriptions() {
+  subscriptions = await api("GET", "/subscriptions");
+  renderSubscriptions();
+}
+
+function renderSubscriptions() {
+  $("#subscriptions-count").textContent = subscriptions.length;
+  const body = $("#subscriptions-body");
+  if (!subscriptions.length) {
+    body.innerHTML = `<tr class="empty-row"><td colspan="7">No subscriptions yet</td></tr>`;
+    return;
+  }
+  body.innerHTML = subscriptions.map((s) => `
+    <tr>
+      <td class="num">${money(s.amount_minor)} ${s.currency}</td>
+      <td>${intervalLabel(s.interval_seconds)}</td>
+      <td class="mono">${new Date(s.next_run_at).toLocaleString()}</td>
+      <td class="num">${s.cycle_number}</td>
+      <td class="num">${s.failure_count}</td>
+      <td>${badge(s.status)}</td>
+      <td>
+        ${s.status !== "cancelled" ? `<button class="btn small danger-outline" data-cancel-sub="${s.id}">Cancel</button>` : ""}
+      </td>
+    </tr>
+  `).join("");
+}
+
+$("#form-subscription").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("POST", "/subscriptions", {
+      idempotencyKey: newIdempotencyKey(),
+      body: {
+        payer_account_id: $("#sub-payer").value,
+        payee_account_id: $("#sub-payee").value,
+        amount_minor: Number($("#sub-amount").value),
+        currency: $("#sub-currency").value.trim().toUpperCase(),
+        interval_seconds: Number($("#sub-interval").value),
+      },
+    });
+    toast("Subscription created", "success");
+    $("#sub-amount").value = "";
+    await loadSubscriptions();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+$("#subscriptions-body").addEventListener("click", async (e) => {
+  const cancelId = e.target.dataset.cancelSub;
+  if (!cancelId) return;
+  try {
+    await api("POST", `/subscriptions/${cancelId}/cancel`);
+    toast("Subscription cancelled", "success");
+    await loadSubscriptions();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+// ============================================================================
+// SPLIT BILL
+// ============================================================================
+
+let splits = [];
+// account_id -> display name typed into the "who had what" description —
+// defaults to owner_id, since that's the only human-readable label an
+// account actually has here.
+let splitParticipantNames = {};
+
+function renderSplitParticipants(cashOnly) {
+  const box = $("#split-participants");
+  if (!cashOnly.length) {
+    box.innerHTML = `<p class="hint">Create a cash account first.</p>`;
+    return;
+  }
+  box.innerHTML = cashOnly.map((a) => {
+    const checked = splitParticipantNames[a.id] !== undefined;
+    const name = splitParticipantNames[a.id] ?? a.owner_id;
+    return `
+      <div class="share-row">
+        <input type="checkbox" data-split-participant="${a.id}" ${checked ? "checked" : ""} />
+        <span class="share-name">${a.owner_id} — ${a.name} (${shortId(a.id)})</span>
+        <input type="text" data-split-name="${a.id}" value="${name}" placeholder="name used in description" style="width:140px" />
+      </div>
+    `;
+  }).join("");
+}
+
+// Persists checkbox/name-input state into splitParticipantNames as the user
+// edits it — without this, ANY accounts reload (settling a share, creating
+// an account, a manual refresh) calls fillAccountDropdowns() ->
+// renderSplitParticipants(), which would otherwise rebuild the list from
+// scratch and silently wipe out whichever boxes the user had just checked.
+// "input" covers text-as-you-type; checkboxes fire it too in every
+// evergreen browser, so one listener handles both cases.
+$("#split-participants").addEventListener("input", (e) => {
+  const checkbox = e.target.closest("[data-split-participant]");
+  const nameInput = e.target.closest("[data-split-name]");
+  if (checkbox) {
+    const accountId = checkbox.dataset.splitParticipant;
+    if (checkbox.checked) {
+      const existingNameInput = $(`[data-split-name="${accountId}"]`);
+      splitParticipantNames[accountId] = existingNameInput?.value || accountId;
+    } else {
+      delete splitParticipantNames[accountId];
+    }
+  } else if (nameInput) {
+    const accountId = nameInput.dataset.splitName;
+    if (accountId in splitParticipantNames) splitParticipantNames[accountId] = nameInput.value;
+  }
+});
+
+function selectedSplitParticipants() {
+  return $$("[data-split-participant]", $("#split-participants"))
+    .filter((cb) => cb.checked)
+    .map((cb) => {
+      const accountId = cb.dataset.splitParticipant;
+      const nameInput = $(`[data-split-name="${accountId}"]`);
+      return { account_id: accountId, name: (nameInput.value || accountId).trim() };
+    });
+}
+
+function renderShareInputs(shares, participants) {
+  const box = $("#split-shares");
+  if (!participants.length) {
+    box.innerHTML = `<p class="hint">Pick participants above first.</p>`;
+    return;
+  }
+  box.innerHTML = participants.map((p) => `
+    <div class="share-row">
+      <span class="share-name">${p.name}</span>
+      <input type="number" min="0" data-share-account="${p.account_id}" value="${shares[p.account_id] ?? ""}" />
+    </div>
+  `).join("");
+}
+
+$("#btn-suggest-split").addEventListener("click", async () => {
+  const participants = selectedSplitParticipants();
+  if (!participants.length) { toast("Pick at least one participant", "error"); return; }
+  const totalMinor = Number($("#split-total").value);
+  if (!totalMinor) { toast("Enter the total first", "error"); return; }
+  try {
+    const suggestion = await api("POST", "/bill-splits/suggest", {
+      body: {
+        description: $("#split-narrative").value.trim(),
+        total_minor: totalMinor,
+        participants,
+      },
+    });
+    renderShareInputs(suggestion.shares, participants);
+    $("#split-suggestion-note").textContent = suggestion.note;
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+$("#form-split").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const participants = selectedSplitParticipants();
+  if (!participants.length) { toast("Pick at least one participant", "error"); return; }
+
+  const shareInputs = $$("[data-share-account]", $("#split-shares"));
+  if (!shareInputs.length) { toast("Click \"Suggest split\" first, then adjust if needed", "error"); return; }
+
+  const shares = shareInputs.map((input) => ({
+    account_id: input.dataset.shareAccount,
+    share_minor: Number(input.value),
+  }));
+  const totalMinor = Number($("#split-total").value);
+  const shareSum = shares.reduce((sum, s) => sum + s.share_minor, 0);
+  if (shareSum !== totalMinor) {
+    toast(`Shares add up to ${money(shareSum)}, not ${money(totalMinor)} — adjust before creating`, "error");
+    return;
+  }
+
+  try {
+    await api("POST", "/bill-splits", {
+      idempotencyKey: newIdempotencyKey(),
+      body: {
+        payer_account_id: $("#split-payer").value,
+        description: $("#split-description").value.trim(),
+        total_minor: totalMinor,
+        currency: $("#split-currency").value.trim().toUpperCase(),
+        shares,
+      },
+    });
+    toast("Split created", "success");
+    $("#form-split").reset();
+    $("#split-currency").value = "INR";
+    $("#split-shares").innerHTML = "";
+    $("#split-suggestion-note").textContent = "";
+    await loadSplits();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+async function loadSplits() {
+  splits = await api("GET", "/bill-splits");
+  renderSplits();
+}
+
+function renderSplits() {
+  $("#splits-count").textContent = splits.length;
+  const list = $("#splits-list");
+  if (!splits.length) {
+    list.innerHTML = `<p class="hint">No splits yet</p>`;
+    return;
+  }
+  list.innerHTML = splits.map((s) => `
+    <div class="split-card">
+      <div class="split-header">
+        <span class="desc">${s.description}</span>
+        <span class="mono">${money(s.total_minor)} ${s.currency}</span>
+      </div>
+      ${s.shares.map((share) => `
+        <div class="split-share-row">
+          <span>${accountLabel(share.account_id)}</span>
+          <span>
+            ${money(share.share_minor)}
+            ${share.status === "settled"
+              ? `<span class="badge ok">settled</span>`
+              : `<button class="btn small" data-settle-share="${share.id}">Settle</button>`}
+          </span>
+        </div>
+      `).join("")}
+    </div>
+  `).join("");
+}
+
+function accountLabel(accountId) {
+  const account = accounts.find((a) => a.id === accountId);
+  return account ? `${account.owner_id} — ${account.name}` : shortId(accountId);
+}
+
+$("#splits-list").addEventListener("click", async (e) => {
+  const shareId = e.target.dataset.settleShare;
+  if (!shareId) return;
+  try {
+    await api("POST", `/bill-splits/shares/${shareId}/settle`, { idempotencyKey: newIdempotencyKey() });
+    toast("Share settled", "success");
+    await Promise.all([loadSplits(), loadAccounts()]);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
 // --- manual refresh buttons -------------------------------------------------
 
 $$("[data-refresh]").forEach((btn) => {
@@ -557,6 +881,9 @@ $$("[data-refresh]").forEach((btn) => {
       if (target === "accounts") await loadAccounts();
       if (target === "payments") await loadPayments();
       if (target === "trading") await loadTradingData();
+      if (target === "fraud") await loadFraud();
+      if (target === "subscriptions") await loadSubscriptions();
+      if (target === "split") await loadSplits();
       toast("Refreshed", "success");
     } catch (err) {
       toast(err.message, "error");
@@ -570,7 +897,15 @@ async function boot() {
   await checkHealth();
   setInterval(checkHealth, 8000);
   try {
-    await Promise.all([loadAccounts(), loadPayments(), loadInstruments()]);
+    // Accounts first and awaited alone: renderSplits() below looks up
+    // account owner names from the `accounts` array synchronously, so it
+    // needs to be populated before loadSplits() can run, not racing it
+    // inside the same Promise.all.
+    await loadAccounts();
+    await Promise.all([
+      loadPayments(), loadInstruments(),
+      loadFraud(), loadSubscriptions(), loadSplits(),
+    ]);
   } catch (err) {
     toast(`Could not load initial data: ${err.message}`, "error");
   }

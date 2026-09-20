@@ -32,6 +32,9 @@
     <button class="tab-btn active" data-tab="accounts">Accounts</button>
     <button class="tab-btn" data-tab="payments">Payments</button>
     <button class="tab-btn" data-tab="trading">Trading</button>
+    <button class="tab-btn" data-tab="fraud">Fraud</button>
+    <button class="tab-btn" data-tab="subscriptions">Subscriptions</button>
+    <button class="tab-btn" data-tab="split">Split Bill</button>
   </nav>
 
   <main>
@@ -269,6 +272,150 @@
             </tr></thead>
             <tbody id="trades-body"><tr class="empty-row"><td colspan="4">No trades yet</td></tr></tbody>
           </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== FRAUD ==================== -->
+    <section class="panel" id="panel-fraud">
+      <div class="card">
+        <h2>Flagged payments <span class="count" id="fraud-count">0</span>
+          <span class="section-actions">
+            <select id="fraud-filter" style="width:auto">
+              <option value="pending" selected>pending</option>
+              <option value="approved">approved</option>
+              <option value="blocked">blocked</option>
+              <option value="">all</option>
+            </select>
+            <button class="btn secondary small" data-refresh="fraud">Refresh</button>
+          </span>
+        </h2>
+        <p class="hint">
+          A background consumer scores every authorized payment against three rules
+          (velocity, amount-vs-history, rapid authorize/void) and holds suspicious
+          ones here for review — it never blocks a payment on its own.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>Reason</th><th>Detail</th><th class="num">Amount</th>
+              <th>Payment status</th><th>Flag status</th><th>Actions</th>
+            </tr></thead>
+            <tbody id="fraud-body"><tr class="empty-row"><td colspan="6">No flagged payments</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SUBSCRIPTIONS ==================== -->
+    <section class="panel" id="panel-subscriptions">
+      <div class="grid">
+        <div class="card">
+          <h2>New subscription</h2>
+          <form id="form-subscription">
+            <div class="field">
+              <label for="sub-payer">Payer account</label>
+              <select id="sub-payer" required></select>
+            </div>
+            <div class="field">
+              <label for="sub-payee">Payee account</label>
+              <select id="sub-payee" required></select>
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="sub-amount">Amount (minor units)</label>
+                <input type="number" id="sub-amount" min="1" placeholder="4900" required />
+              </div>
+              <div class="field">
+                <label for="sub-currency">Currency</label>
+                <input type="text" id="sub-currency" value="INR" required />
+              </div>
+            </div>
+            <div class="field">
+              <label for="sub-interval">Charge every</label>
+              <select id="sub-interval">
+                <option value="30">30 seconds (demo)</option>
+                <option value="300">5 minutes (demo)</option>
+                <option value="86400">1 day</option>
+                <option value="604800">7 days</option>
+                <option value="2592000">30 days</option>
+              </select>
+            </div>
+            <p class="hint">
+              The scheduler (<code>make scheduler</code>) charges due subscriptions on its
+              own clock — no separate request needed once this is created.
+            </p>
+            <button class="btn" type="submit">Create subscription</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Subscriptions <span class="count" id="subscriptions-count">0</span>
+            <span class="section-actions"><button class="btn secondary small" data-refresh="subscriptions">Refresh</button></span>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr>
+                <th class="num">Amount</th><th>Every</th><th>Next run</th>
+                <th class="num">Cycle</th><th class="num">Failures</th><th>Status</th><th>Actions</th>
+              </tr></thead>
+              <tbody id="subscriptions-body"><tr class="empty-row"><td colspan="7">No subscriptions yet</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SPLIT BILL ==================== -->
+    <section class="panel" id="panel-split">
+      <div class="grid">
+        <div class="card">
+          <h2>New split</h2>
+          <form id="form-split">
+            <div class="field">
+              <label for="split-payer">Who paid</label>
+              <select id="split-payer" required></select>
+            </div>
+            <div class="field">
+              <label for="split-description">Description</label>
+              <input type="text" id="split-description" placeholder="Dinner at Cafe X" required />
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="split-total">Total (minor units)</label>
+                <input type="number" id="split-total" min="1" placeholder="100000" required />
+              </div>
+              <div class="field">
+                <label for="split-currency">Currency</label>
+                <input type="text" id="split-currency" value="INR" required />
+              </div>
+            </div>
+            <div class="field">
+              <label>Split between</label>
+              <div id="split-participants" class="table-wrap"></div>
+              <p class="hint">Pick who's in on this split — pulled from your accounts.</p>
+            </div>
+            <div class="field">
+              <label for="split-narrative">Describe who had what (optional)</label>
+              <textarea id="split-narrative" rows="3"
+                placeholder="Alice had pizza 400 and coke 100. Bob had salad 300. Carol and Alice shared dessert 200."
+              ></textarea>
+            </div>
+            <button class="btn secondary" id="btn-suggest-split" type="button">Suggest split</button>
+            <p class="hint" id="split-suggestion-note"></p>
+            <div class="field">
+              <label>Shares (editable — must add up to the total)</label>
+              <div id="split-shares" class="table-wrap"></div>
+            </div>
+            <button class="btn" type="submit">Create split</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Splits <span class="count" id="splits-count">0</span>
+            <span class="section-actions"><button class="btn secondary small" data-refresh="split">Refresh</button></span>
+          </h2>
+          <div id="splits-list"></div>
         </div>
       </div>
     </section>
