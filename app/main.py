@@ -9,8 +9,11 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 from starlette.responses import JSONResponse, Response
 
+from app.api.bill_split_routes import router as bill_split_router
+from app.api.fraud_routes import router as fraud_router
 from app.api.rate_limit import RateLimitMiddleware, new_limiter
 from app.api.routes import router
+from app.api.subscription_routes import router as subscription_router
 from app.api.trading_routes import router as trading_router
 from app.core.config import settings
 from app.core.metrics import MetricsMiddleware
@@ -61,6 +64,9 @@ app.add_middleware(
 )
 app.include_router(router)
 app.include_router(trading_router)
+app.include_router(fraud_router)
+app.include_router(subscription_router)
+app.include_router(bill_split_router)
 
 
 @app.exception_handler(Exception)
