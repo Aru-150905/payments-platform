@@ -73,6 +73,37 @@ class Settings(BaseSettings):
     relay_metrics_port: int = 9101
     consumer_metrics_port: int = 9102
 
+    # --- fraud detection — see docs/adr/0010-fraud-detection.md ------------
+    # Its own consumer group, same reasoning as read_model_consumer_group:
+    # two groups on the same topic must never share an id, or Kafka splits
+    # the partitions between them instead of each seeing every message.
+    fraud_consumer_group: str = "payments-fraud-v1"
+    fraud_consumer_metrics_port: int = 9103
+    # velocity: too many payments too fast from one account.
+    fraud_velocity_window_s: int = 60
+    fraud_velocity_threshold: int = 5
+    # amount anomaly: this payment vs. the account's own history. Needs at
+    # least `fraud_amount_min_history` prior payments before it will ever
+    # fire — a brand-new account's first payment has no history to be
+    # anomalous against.
+    fraud_amount_multiplier: float = 5.0
+    fraud_amount_min_history: int = 3
+    # rapid authorize->void: looks like someone probing whether a card/account
+    # works rather than actually trying to pay.
+    fraud_void_window_s: int = 300
+    fraud_void_threshold: int = 3
+
+    # --- recurring payments — see docs/adr/0011-recurring-payments.md ------
+    # How often the scheduler process wakes up to look for due subscriptions.
+    # Short by real-billing standards on purpose: a 30-second demo
+    # subscription should visibly charge within a few polls, not sit for a
+    # minute before the first one.
+    subscription_scheduler_interval_s: int = 5
+    # Consecutive failures (not lifetime failures) before a subscription
+    # pauses itself rather than continuing to retry forever against a payer
+    # that can't currently fund it.
+    subscription_max_failures: int = 3
+
     def kafka_security_kwargs(self) -> dict[str, str]:
         """
         aiokafka connection kwargs derived from kafka_security_protocol.
