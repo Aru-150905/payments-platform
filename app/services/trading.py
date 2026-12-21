@@ -250,7 +250,12 @@ async def place_order(
         return existing
 
     # --- 1. resolve and validate the instrument and cash account ----------
-    instrument = await session.get(Instrument, instrument_id)
+    # FOR UPDATE on the instrument row, held until the caller commits, makes
+    # orders for one instrument run one at a time. It must come before the
+    # book is read. Locking only the resting orders (step 2) is not enough: a
+    # concurrent order that has not committed yet has no visible row to lock,
+    # so two crossing orders could each miss the other and both rest unmatched.
+    instrument = await session.get(Instrument, instrument_id, with_for_update=True)
     if instrument is None:
         raise TradingError(f"instrument {instrument_id} not found")
 
@@ -269,8 +274,9 @@ async def place_order(
     # --- 2. lock the resting book for this instrument -----------------------
     # Coarse on purpose: every OPEN/PARTIALLY_FILLED order for the
     # instrument, not just the handful an incoming order will actually
-    # touch. This is the DB-row-lock stand-in ADR 0008 Decision 3 contrasts
-    # with a real exchange's single-threaded in-memory matching engine.
+    # touch. Together with the instrument lock above, this is the DB-row-lock
+    # stand-in ADR 0008 Decision 3 contrasts with a real exchange's
+    # single-threaded in-memory matching engine.
     resting_rows = (
         await session.execute(
             select(Order)
