@@ -90,10 +90,12 @@ Worth being explicit about, since the gap between this project and a real
 venue is instructive, not embarrassing:
 
 - **A dedicated, single-threaded, in-memory matching engine per instrument**,
-  not a database row lock. This project locks every resting order for an
-  instrument with `SELECT ... FOR UPDATE` before matching (`app/services/
-  trading.py`), which serializes concurrent orders for the same instrument
-  correctly but is orders of magnitude slower than what it's standing in
+  not a database row lock. This project locks the instrument's row, then
+  every resting order, with `SELECT ... FOR UPDATE` before matching
+  (`app/services/trading.py`). The instrument lock is what serializes
+  concurrent orders: locking resting orders alone cannot cover an order that
+  has not been inserted yet, so two crossing orders could miss each other.
+  This is orders of magnitude slower than what it's standing in
   for: a real venue keeps the live book for one instrument in the memory of
   one thread that owns it exclusively, so "lock" is just "this is the only
   thread that ever touches this book" — no lock, no wait, no context switch.
