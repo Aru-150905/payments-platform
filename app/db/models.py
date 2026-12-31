@@ -167,6 +167,9 @@ class Account(Base):
         UniqueConstraint(
             "owner_id", "name", "currency", name="uq_accounts_owner_name_currency"
         ),
+        # GET /accounts orders by created_at DESC LIMIT 500 with no filter —
+        # see migrations/0008_list_endpoint_indexes.py.
+        Index("ix_accounts_created_at", "created_at"),
     )
 
 
@@ -300,6 +303,9 @@ class Payment(Base):
             "payer_account_id <> payee_account_id",
             name="ck_payment_distinct_accounts",
         ),
+        # GET /payments orders by created_at DESC LIMIT 500 with no filter —
+        # see migrations/0008_list_endpoint_indexes.py.
+        Index("ix_payments_created_at", "created_at"),
     )
 
 
@@ -323,7 +329,7 @@ class Instrument(Base):
     quote_currency: Mapped[str] = mapped_column(String(3))
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
+        DateTime(timezone=True), server_default=func.now(), index=True
     )
 
     __table_args__ = (
@@ -458,7 +464,7 @@ class Trade(Base):
     )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
+        DateTime(timezone=True), server_default=func.now(), index=True
     )
 
     __table_args__ = (
@@ -601,7 +607,7 @@ class FlaggedPayment(Base):
     )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
+        DateTime(timezone=True), server_default=func.now(), index=True
     )
     resolved_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -657,7 +663,7 @@ class Subscription(Base):
     )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
+        DateTime(timezone=True), server_default=func.now(), index=True
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -702,7 +708,7 @@ class BillSplit(Base):
     currency: Mapped[str] = mapped_column(String(3))
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
+        DateTime(timezone=True), server_default=func.now(), index=True
     )
 
     __table_args__ = (
