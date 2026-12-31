@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     circuit_breaker_failure_threshold: int = 5
     circuit_breaker_recovery_timeout_s: float = 30.0
 
+    # How long the relay waits for Kafka to acknowledge one event before it
+    # counts as a failure. Needed because the idempotent producer retries
+    # forever on its own, so without a limit the breaker never sees a failure.
+    kafka_publish_timeout_s: float = 10.0
+
     # M5: where each process's own Prometheus scrape endpoint listens. The
     # API exposes /metrics on its own FastAPI port; the relay and consumer
     # are standalone processes (not part of the FastAPI app) and need a
