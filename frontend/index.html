@@ -26,6 +26,10 @@
     <button class="tab-btn active" data-tab="accounts">Accounts</button>
     <button class="tab-btn" data-tab="payments">Payments</button>
     <button class="tab-btn" data-tab="trading">Trading</button>
+    <button class="tab-btn" data-tab="fraud">Fraud</button>
+    <button class="tab-btn" data-tab="subscriptions">Subscriptions</button>
+    <button class="tab-btn" data-tab="split">Split Bill</button>
+    <button class="tab-btn" data-tab="groups">Groups</button>
   </nav>
 
   <main>
@@ -64,6 +68,16 @@
               <input type="checkbox" id="acc-negative" />
               <label for="acc-negative">Allow negative balance</label>
             </div>
+            <div class="row">
+              <div class="field">
+                <label for="acc-daily-limit">Daily limit (minor units, optional)</label>
+                <input type="number" id="acc-daily-limit" min="1" placeholder="no limit" />
+              </div>
+              <div class="field">
+                <label for="acc-monthly-limit">Monthly limit (optional)</label>
+                <input type="number" id="acc-monthly-limit" min="1" placeholder="no limit" />
+              </div>
+            </div>
             <button class="btn" type="submit">Create account</button>
           </form>
         </div>
@@ -81,6 +95,31 @@
             </table>
           </div>
         </div>
+      </div>
+
+      <div class="card">
+        <h2>Spending limit</h2>
+        <p class="hint">
+          An optional cap checked before a payment is even authorized — see
+          app/services/limits.py. No limit set means no cap.
+        </p>
+        <div class="row" style="align-items:flex-end">
+          <div class="field" style="flex:2">
+            <label for="limit-account">Account</label>
+            <select id="limit-account"></select>
+          </div>
+          <div class="field">
+            <label for="limit-daily">Daily limit</label>
+            <input type="number" id="limit-daily" min="1" placeholder="no limit" />
+          </div>
+          <div class="field">
+            <label for="limit-monthly">Monthly limit</label>
+            <input type="number" id="limit-monthly" min="1" placeholder="no limit" />
+          </div>
+          <button class="btn secondary" id="btn-load-limit" type="button">Load</button>
+          <button class="btn" id="btn-save-limit" type="button">Save</button>
+        </div>
+        <div class="stat-row" id="limit-stats"></div>
       </div>
     </section>
 
@@ -227,6 +266,245 @@
               <th class="num">Price</th><th class="num">Qty</th><th>Buy order</th><th>Sell order</th>
             </tr></thead>
             <tbody id="trades-body"><tr class="empty-row"><td colspan="4">No trades yet</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== FRAUD ==================== -->
+    <section class="panel" id="panel-fraud">
+      <div class="card">
+        <h2>Flagged payments <span class="count" id="fraud-count">0</span>
+          <span class="section-actions">
+            <select id="fraud-filter" style="width:auto">
+              <option value="pending" selected>pending</option>
+              <option value="approved">approved</option>
+              <option value="blocked">blocked</option>
+              <option value="">all</option>
+            </select>
+            <button class="btn secondary small" data-refresh="fraud">Refresh</button>
+          </span>
+        </h2>
+        <p class="hint">
+          A background consumer scores every authorized payment against three rules
+          (velocity, amount-vs-history, rapid authorize/void) and holds suspicious
+          ones here for review — it never blocks a payment on its own.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>Reason</th><th>Detail</th><th class="num">Amount</th>
+              <th>Payment status</th><th>Flag status</th><th>Actions</th>
+            </tr></thead>
+            <tbody id="fraud-body"><tr class="empty-row"><td colspan="6">No flagged payments</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SUBSCRIPTIONS ==================== -->
+    <section class="panel" id="panel-subscriptions">
+      <div class="grid">
+        <div class="card">
+          <h2>New subscription</h2>
+          <form id="form-subscription">
+            <div class="field">
+              <label for="sub-payer">Payer account</label>
+              <select id="sub-payer" required></select>
+            </div>
+            <div class="field">
+              <label for="sub-payee">Payee account</label>
+              <select id="sub-payee" required></select>
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="sub-amount">Amount (minor units)</label>
+                <input type="number" id="sub-amount" min="1" placeholder="4900" required />
+              </div>
+              <div class="field">
+                <label for="sub-currency">Currency</label>
+                <input type="text" id="sub-currency" value="INR" required />
+              </div>
+            </div>
+            <div class="field">
+              <label for="sub-interval">Charge every</label>
+              <select id="sub-interval">
+                <option value="30">30 seconds (demo)</option>
+                <option value="300">5 minutes (demo)</option>
+                <option value="86400">1 day</option>
+                <option value="604800">7 days</option>
+                <option value="2592000">30 days</option>
+              </select>
+            </div>
+            <p class="hint">
+              The scheduler (<code>make scheduler</code>) charges due subscriptions on its
+              own clock — no separate request needed once this is created.
+            </p>
+            <button class="btn" type="submit">Create subscription</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Subscriptions <span class="count" id="subscriptions-count">0</span>
+            <span class="section-actions"><button class="btn secondary small" data-refresh="subscriptions">Refresh</button></span>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr>
+                <th class="num">Amount</th><th>Every</th><th>Next run</th>
+                <th class="num">Cycle</th><th class="num">Failures</th><th>Status</th><th>Actions</th>
+              </tr></thead>
+              <tbody id="subscriptions-body"><tr class="empty-row"><td colspan="7">No subscriptions yet</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SPLIT BILL ==================== -->
+    <section class="panel" id="panel-split">
+
+      <div class="card" id="voice-split-card">
+        <h2>Speak your split <span class="badge info" id="voice-support-badge">checking&hellip;</span></h2>
+        <p class="hint">
+          Say something like <em>"I paid 500 for dinner with Priya and Rohan"</em> — the
+          browser transcribes it locally (Web Speech API, Chrome only), then a free
+          rule-based parser (no LLM, no API key — see docs/adr/0012-bill-splitting.md
+          Decision 2) turns it into a draft below. Nothing is created until you review
+          and press "Create split" in the form.
+        </p>
+        <div class="row" style="align-items:flex-end">
+          <div class="field" style="flex:2">
+            <label for="voice-speaker">You are</label>
+            <select id="voice-speaker"></select>
+          </div>
+          <button class="btn secondary" id="btn-voice-start" type="button">🎤 Start speaking</button>
+        </div>
+        <p class="hint" id="voice-transcript"></p>
+        <p class="hint" id="voice-note"></p>
+        <details id="voice-type-fallback">
+          <summary class="hint">Prefer typing? Type the same sentence instead</summary>
+          <div class="row" style="align-items:flex-end">
+            <div class="field" style="flex:3">
+              <label for="voice-typed">Type it instead</label>
+              <input id="voice-typed" type="text" maxlength="2000"
+                     placeholder="I paid 500 for dinner with Priya and Rohan">
+            </div>
+            <button class="btn secondary" id="btn-voice-typed" type="button">Parse text</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <h2>New split</h2>
+          <form id="form-split">
+            <div class="field">
+              <label for="split-payer">Who paid</label>
+              <select id="split-payer" required></select>
+            </div>
+            <div class="field">
+              <label for="split-group">Group (optional)</label>
+              <select id="split-group">
+                <option value="">No group — standalone split</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="split-description">Description</label>
+              <input type="text" id="split-description" placeholder="Dinner at Cafe X" required />
+            </div>
+            <div class="row">
+              <div class="field">
+                <label for="split-total">Total (minor units)</label>
+                <input type="number" id="split-total" min="1" placeholder="100000" required />
+              </div>
+              <div class="field">
+                <label for="split-currency">Currency</label>
+                <input type="text" id="split-currency" value="INR" required />
+              </div>
+            </div>
+            <div class="field">
+              <label>Split between</label>
+              <div class="contact-search">
+                <input type="text" id="split-contact-search" placeholder="Search contacts by name to add…" autocomplete="off" />
+                <div class="contact-results" id="split-contact-results" hidden></div>
+              </div>
+              <div id="split-participants" class="table-wrap"></div>
+              <p class="hint">Search above, or pick from the full list — pulled from your accounts.</p>
+            </div>
+            <div class="field">
+              <label for="split-narrative">Describe who had what (optional)</label>
+              <textarea id="split-narrative" rows="3"
+                placeholder="Alice had pizza 400 and coke 100. Bob had salad 300. Carol and Alice shared dessert 200."
+              ></textarea>
+            </div>
+            <button class="btn secondary" id="btn-suggest-split" type="button">Suggest split</button>
+            <p class="hint" id="split-suggestion-note"></p>
+            <div class="field">
+              <label>Shares (editable — must add up to the total)</label>
+              <div id="split-shares" class="table-wrap"></div>
+            </div>
+            <button class="btn" type="submit">Create split</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Splits <span class="count" id="splits-count">0</span>
+            <span class="section-actions"><button class="btn secondary small" data-refresh="split">Refresh</button></span>
+          </h2>
+          <div id="splits-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== GROUPS ==================== -->
+    <section class="panel" id="panel-groups">
+      <div class="grid">
+        <div class="card">
+          <h2>New group</h2>
+          <form id="form-group">
+            <div class="field">
+              <label for="group-name">Group name</label>
+              <input type="text" id="group-name" placeholder="Goa trip" required />
+            </div>
+            <div class="field">
+              <label>Members</label>
+              <div class="contact-search">
+                <input type="text" id="group-contact-search" placeholder="Search contacts by name to add…" autocomplete="off" />
+                <div class="contact-results" id="group-contact-results" hidden></div>
+              </div>
+              <div id="group-members-picked" class="table-wrap"></div>
+              <p class="hint">Search and add at least one member.</p>
+            </div>
+            <button class="btn" type="submit">Create group</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Groups <span class="count" id="groups-count">0</span>
+            <span class="section-actions"><button class="btn secondary small" data-refresh="groups">Refresh</button></span>
+          </h2>
+          <div id="groups-list"></div>
+        </div>
+      </div>
+
+      <div class="card" id="group-detail-card" hidden>
+        <h2 id="group-detail-title">Group</h2>
+        <div class="stat-row" id="group-balances"></div>
+        <h3 style="margin:16px 0 8px;font-size:12.5px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em">
+          Smart settlement — fewest transfers that settle everyone
+        </h3>
+        <p class="hint">
+          Nets every member's position across the group's splits first (someone owed
+          500 who also owes 500 elsewhere cancels out entirely), then pairs the
+          largest remaining debtor with the largest remaining creditor, repeatedly —
+          see app/domain/settlement.py for the algorithm and why greedy, not exhaustive
+          search, is the right call here.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Owes</th><th></th><th>Owed to</th><th class="num">Amount</th><th>Action</th></tr></thead>
+            <tbody id="group-settlement-body"><tr class="empty-row"><td colspan="5">Everyone's settled up</td></tr></tbody>
           </table>
         </div>
       </div>

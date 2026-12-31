@@ -1,3 +1,8 @@
+[project]
+name = "payments-platform"
+version = "0.1.0"
+authors = [{ name = "Arihant Rakhecha" }]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

@@ -92,6 +92,29 @@ class OrderStatus(enum.StrEnum):
     CANCELLED = "cancelled"
 
 
+class FlaggedPaymentStatus(enum.StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    BLOCKED = "blocked"
+
+
+class SubscriptionStatus(enum.StrEnum):
+    ACTIVE = "active"
+    # Reached after `subscription_max_failures` consecutive failed charge
+    # attempts (app/services/subscriptions.py) — never auto-resumes, because
+    # a subscription resuming itself the instant a balance ticks back up,
+    # with no one having decided to re-enable it, is how a flaky funding
+    # source turns into a customer getting billed the moment they didn't
+    # ask to be.
+    PAUSED = "paused"
+    CANCELLED = "cancelled"
+
+
+class BillShareStatus(enum.StrEnum):
+    OWED = "owed"
+    SETTLED = "settled"
+
+
 # --------------------------------------------------------------------------
 # Accounts and balances
 # --------------------------------------------------------------------------
@@ -144,6 +167,9 @@ class Account(Base):
         UniqueConstraint(
             "owner_id", "name", "currency", name="uq_accounts_owner_name_currency"
         ),
+        # GET /accounts orders by created_at DESC LIMIT 500 with no filter —
+        # see migrations/0008_list_endpoint_indexes.py.
+        Index("ix_accounts_created_at", "created_at"),
     )
 
 
@@ -277,6 +303,9 @@ class Payment(Base):
             "payer_account_id <> payee_account_id",
             name="ck_payment_distinct_accounts",
         ),
+        # GET /payments orders by created_at DESC LIMIT 500 with no filter —
+        # see migrations/0008_list_endpoint_indexes.py.
+        Index("ix_payments_created_at", "created_at"),
     )
 
 
@@ -300,7 +329,7 @@ class Instrument(Base):
     quote_currency: Mapped[str] = mapped_column(String(3))
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
+        DateTime(timezone=True), server_default=func.now(), index=True
     )
 
     __table_args__ = (
@@ -435,7 +464,7 @@ class Trade(Base):
     )
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
+        DateTime(timezone=True), server_default=func.now(), index=True
     )
 
     __table_args__ = (
@@ -541,4 +570,321 @@ class ProcessedEvent(Base):
     consumer_group: Mapped[str] = mapped_column(String(64), primary_key=True)
     processed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
+    )
+
+
+# --------------------------------------------------------------------------
+# Fraud detection — see docs/adr/0010-fraud-detection.md
+# --------------------------------------------------------------------------
+
+class FlaggedPayment(Base):
+    """
+    A payment the fraud consumer's rules found suspicious. Deliberately NOT a
+    block: the payment has already been authorized by the time this row can
+    exist (see app/events/fraud_consumer.py — it reacts to `payment.authorized`
+    off the event stream, same as the read-model consumer, so scoring can
+    never add latency to the payment request itself). This is a hold for
+    human review, not a rejection; `status` records what the reviewer did
+    about it.
+    """
+    __tablename__ = "flagged_payments"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=_uuid
+    )
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("payments.id"), index=True
+    )
+    # Which rule fired — "velocity" / "amount_anomaly" / "rapid_void". A
+    # payment can trigger more than one rule; each gets its own row rather
+    # than a combined one, so the review UI can show every reason
+    # independently instead of concatenating them into one opaque string.
+    reason: Mapped[str] = mapped_column(String(32))
+    detail: Mapped[str] = mapped_column(String(256))
+    status: Mapped[FlaggedPaymentStatus] = mapped_column(
+        Enum(FlaggedPaymentStatus, native_enum=False, length=16),
+        default=FlaggedPaymentStatus.PENDING,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+# --------------------------------------------------------------------------
+# Recurring payments — see docs/adr/0011-recurring-payments.md
+# --------------------------------------------------------------------------
+
+class Subscription(Base):
+    """
+    "Charge `amount_minor` every `interval_seconds`." The scheduler
+    (app/events/subscription_scheduler.py) is the only writer that advances
+    `next_run_at` and `cycle_number` — a client never sets them directly, the
+    same way a client never sets a Payment's `status`.
+
+    `interval_seconds` rather than a DAILY/WEEKLY/MONTHLY enum: a real
+    subscription needs exactly one number (how often), and encoding it as
+    seconds instead of a fixed vocabulary means a 30-second interval for a
+    live demo and a 30-day interval for a real monthly plan are the same
+    column, not a special case bolted on so the schema is demoable.
+    """
+    __tablename__ = "subscriptions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=_uuid
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+
+    payer_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id")
+    )
+    payee_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id")
+    )
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    currency: Mapped[str] = mapped_column(String(3))
+    interval_seconds: Mapped[int] = mapped_column(BigInteger)
+
+    next_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The last cycle successfully attempted (charged OR failed-and-recorded).
+    # The idempotency key each charge posts to the ledger with is
+    # f"sub:{id}:cycle:{cycle_number + 1}" — see charge_due() — so a
+    # scheduler crash between "charge posted" and "cycle_number advanced"
+    # can only ever retry the SAME cycle, never skip or repeat a different
+    # one.
+    cycle_number: Mapped[int] = mapped_column(BigInteger, default=0)
+    failure_count: Mapped[int] = mapped_column(BigInteger, default=0)
+    status: Mapped[SubscriptionStatus] = mapped_column(
+        Enum(SubscriptionStatus, native_enum=False, length=16),
+        default=SubscriptionStatus.ACTIVE,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_subscriptions_idempotency"),
+        CheckConstraint("amount_minor > 0", name="ck_subscriptions_amount_positive"),
+        CheckConstraint("interval_seconds > 0", name="ck_subscriptions_interval_positive"),
+        CheckConstraint(
+            "payer_account_id <> payee_account_id",
+            name="ck_subscriptions_distinct_accounts",
+        ),
+    )
+
+
+# --------------------------------------------------------------------------
+# Split groups — see docs/adr/0014-groups-and-smart-settlement.md
+#
+# A group has no owner/admin distinction and no invite flow — it's a named
+# list of existing accounts, nothing more. See the ADR for why "account" is
+# also this system's only concept of "person"/"contact": there is no
+# separate user/auth model to be a member of a group (ADR 0007 Decision 4
+# already made that call for the whole platform, not just here).
+# --------------------------------------------------------------------------
+
+class SplitGroup(Base):
+    __tablename__ = "split_groups"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=_uuid
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
+class SplitGroupMember(Base):
+    """
+    Membership is its own row, not a JSON array on SplitGroup, for the same
+    reason BillShare is its own table rather than a column on BillSplit:
+    querying "which groups is this account in" or "is this account already
+    a member" is a WHERE clause and an index, not a JSON scan.
+    """
+    __tablename__ = "split_group_members"
+
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("split_groups.id"), primary_key=True
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id"), primary_key=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class GroupSettlement(Base):
+    """
+    A record that a smart-settlement Transfer (app/domain/settlement.py) was
+    actually paid — WITHOUT trying to point it back at the individual
+    BillShare rows that produced the net balance it settles. That mapping
+    is genuinely N:M (one simplified transfer can net out obligations from
+    several different splits touching several other people), so rather than
+    forcing a many-to-many reconciliation onto BillShare.settled_payment_id
+    (a single FK), a settlement is tracked as its own fact and net balances
+    are computed as raw share obligations MINUS every recorded settlement —
+    see split_groups.group_net_balances(). Found the hard way: the first
+    version of this feature paid a settlement Payment and then immediately
+    recomputed the exact same "still owed" balance from the original,
+    still-OWED BillShares, since nothing had told the balance calculation a
+    payment had already happened.
+    """
+    __tablename__ = "group_settlements"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=_uuid
+    )
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("split_groups.id"), index=True
+    )
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("payments.id")
+    )
+    debtor_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id")
+    )
+    creditor_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id")
+    )
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+# --------------------------------------------------------------------------
+# Bill splitting — see docs/adr/0012-bill-splitting.md
+# --------------------------------------------------------------------------
+
+class BillSplit(Base):
+    """
+    A shared expense someone already paid for, outside this system (a
+    restaurant, a cab). There is deliberately no ledger entry for the total —
+    the payer's real-world cash left their pocket before this row was ever
+    created, and no account in this system moved as a result of that, so
+    posting a transaction for it would describe a movement that didn't
+    happen here. What DID happen here starts at BillShare.
+    """
+    __tablename__ = "bill_splits"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=_uuid
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+
+    payer_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id")
+    )
+    description: Mapped[str] = mapped_column(String(256))
+    total_minor: Mapped[int] = mapped_column(BigInteger)
+    currency: Mapped[str] = mapped_column(String(3))
+    # Nullable: a split existed as a standalone thing before groups did (ADR
+    # 0012 predates ADR 0014), and still doesn't require one — group_id is
+    # how a split OPTIONALLY feeds into a group's net-balance/settlement
+    # calculation, not a requirement to create one at all.
+    group_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("split_groups.id"), nullable=True, index=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_bill_splits_idempotency"),
+        CheckConstraint("total_minor > 0", name="ck_bill_splits_total_positive"),
+    )
+
+
+class BillShare(Base):
+    """
+    One person's slice of a BillSplit. This IS a real, ledger-visible debt
+    only once `settled_payment_id` is set — settling a share is an ordinary
+    Payment (app/services/payments.py) from the ower's account to the
+    payer's, going through the exact same authorize+capture path, ledger
+    invariants, and idempotency machinery as any other payment. A BillShare
+    never posts to the ledger on its own; it only ever points at the Payment
+    that did.
+    """
+    __tablename__ = "bill_shares"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=_uuid
+    )
+    bill_split_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("bill_splits.id"), index=True
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id")
+    )
+    share_minor: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[BillShareStatus] = mapped_column(
+        Enum(BillShareStatus, native_enum=False, length=16), default=BillShareStatus.OWED
+    )
+    settled_payment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("payments.id"), nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("share_minor > 0", name="ck_bill_shares_positive"),
+        # One share per person per split — if two people split a $10 item
+        # again mid-conversation, that's an edit to the existing share, not
+        # a second row silently doubling what they owe.
+        UniqueConstraint("bill_split_id", "account_id", name="uq_bill_shares_split_account"),
+    )
+
+
+# --------------------------------------------------------------------------
+# Spending limits — see docs/adr/0013-spending-limits.md
+# --------------------------------------------------------------------------
+
+class AccountLimit(Base):
+    """
+    Opt-in per-account spend caps. A row only exists for an account that has
+    at least one limit configured — no row means no limit, not a limit of
+    zero, which is why both columns are nullable rather than defaulting to a
+    sentinel like 0 or -1 that every caller would have to remember means
+    "unlimited."
+    """
+    __tablename__ = "account_limits"
+
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id"), primary_key=True
+    )
+    daily_limit_minor: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    monthly_limit_minor: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "daily_limit_minor IS NOT NULL OR monthly_limit_minor IS NOT NULL",
+            name="ck_account_limits_at_least_one",
+        ),
+        CheckConstraint(
+            "daily_limit_minor IS NULL OR daily_limit_minor > 0",
+            name="ck_account_limits_daily_positive",
+        ),
+        CheckConstraint(
+            "monthly_limit_minor IS NULL OR monthly_limit_minor > 0",
+            name="ck_account_limits_monthly_positive",
+        ),
     )

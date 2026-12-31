@@ -1,5 +1,5 @@
 .PHONY: up ui observability down topics migrate seed api worker relay logs demo \
-	rebuild-read-model reconcile retention-purge load-test web
+	rebuild-read-model reconcile retention-purge load-test web fraud scheduler
 
 up:
 	docker compose up -d
@@ -49,6 +49,19 @@ relay:
 
 worker:
 	python -m app.events.consumer
+
+# Fraud scoring — its own consumer group on the SAME payments.payment.v1
+# topic as `worker` above (see docs/adr/0010-fraud-detection.md), so it runs
+# as a fourth long-lived process alongside api/relay/worker, not instead of
+# any of them.
+fraud:
+	python -m app.events.fraud_consumer
+
+# Recurring payments — not a Kafka consumer, a clock (see
+# docs/adr/0011-recurring-payments.md). Needs `make api` running for its
+# charges to actually go anywhere, same as any other payment.
+scheduler:
+	python -m app.events.subscription_scheduler
 
 logs:
 	docker compose logs -f kafka

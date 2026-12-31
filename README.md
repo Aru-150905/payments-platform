@@ -2,6 +2,8 @@
 
 [![ci](https://github.com/Aru-150905/payments-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Aru-150905/payments-platform/actions/workflows/ci.yml)
 
+**Arihant Rakhecha**
+
 A modular-monolith payments and trading backend built on a shared double-entry
 ledger. Python, FastAPI, PostgreSQL, Kafka and Redis.
 
@@ -107,8 +109,8 @@ up when Kafka returns.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q                 # 99 unit tests, no database or Kafka required
-pytest -q -m integration  # 28 integration tests, need the compose stack migrated and seeded
+pytest -q                 # 143 unit tests, no database or Kafka required
+pytest -q -m integration  # 72 integration tests, need the compose stack migrated and seeded
 ruff check .
 ```
 
@@ -129,6 +131,11 @@ Each decision record says what was rejected and why:
 - [0007: Rate limiting, circuit breaking, metrics and auth](docs/adr/0007-observability.md)
 - [0008: Matching engine](docs/adr/0008-matching-engine.md)
 - [0009: Deployment](docs/adr/0009-deployment.md)
+- [0010: Fraud detection](docs/adr/0010-fraud-detection.md)
+- [0011: Recurring payments](docs/adr/0011-recurring-payments.md)
+- [0012: Bill splitting](docs/adr/0012-bill-splitting.md)
+- [0013: Spending limits](docs/adr/0013-spending-limits.md)
+- [0014: Groups and smart settlement](docs/adr/0014-groups-and-smart-settlement.md)
 
 For operations, see the [runbook](docs/runbook.md).
 
@@ -143,6 +150,23 @@ For operations, see the [runbook](docs/runbook.md).
 5. Creating a payment or an order is idempotent, enforced by a unique index,
    not by an application-level "check then insert".
 
+## Beyond the roadmap
+
+Five features added outside the M1-M7 plan. Each has its own ADR and migration,
+and reuses the existing ledger, payment and outbox code:
+
+| Feature | What it is | Run it | ADR |
+|---|---|---|---|
+| Fraud review | A consumer scores every authorized payment (velocity, amount-vs-history, rapid authorize/void) and holds suspicious ones for human approve/block | `make fraud` | [0010](docs/adr/0010-fraud-detection.md) |
+| Recurring payments | `POST /subscriptions` + a scheduler that charges due cycles, pausing after repeated failures | `make scheduler` | [0011](docs/adr/0011-recurring-payments.md) |
+| Bill splitting | Record a shared expense, get a free rule-based split suggestion from a text description, settle each share as an ordinary payment | no extra process — API only | [0012](docs/adr/0012-bill-splitting.md) |
+| Spending limits | Optional daily/monthly caps per account, checked before a payment ever reaches the ledger | no extra process — API only | [0013](docs/adr/0013-spending-limits.md) |
+| Groups and smart settlement | Named groups of accounts, contact search by name, splits drafted from a spoken or typed sentence, and a settle-up plan that nets debts into at most one transfer fewer than the people involved | no extra process — API only | [0014](docs/adr/0014-groups-and-smart-settlement.md) |
+
+All five are in the local console (`make web`) and have unit tests that need no
+database. Voice input uses the browser's own speech recognition, so it works in
+Chrome only; typing the sentence works everywhere.
+
 ## Known gaps
 
 - **Failed events are logged and skipped.** Retries and the dead-letter queue
@@ -150,3 +174,6 @@ For operations, see the [runbook](docs/runbook.md).
 - The relay polls every 500 ms when idle instead of using LISTEN/NOTIFY.
 - There is no schema registry; event payloads are free-form JSON.
 - Auth is a single static API key, with no per-user identity or permissions.
+- List endpoints return a fixed maximum number of rows, with no pagination.
+- Group balances are not separated by currency, so a group that mixes currencies
+  gets a wrong total (see ADR 0014).
