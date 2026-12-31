@@ -312,31 +312,10 @@ async def place_order(
     )
     result = match(book, incoming)
 
-    # --- 4. settle every fill, update every resting order it touched --------
-    for fill in result.fills:
-        resting_id = fill.sell_order_id if side is OrderSide.BUY else fill.buy_order_id
-        resting_order = resting_by_id[resting_id]
-        resting_party = (
-            resting_order.owner_id, resting_order.cash_account_id, resting_order.position_account_id
-        )
-        incoming_party = (owner_id, cash_account_id, position_account.id)
-        buyer, seller = (
-            (incoming_party, resting_party) if side is OrderSide.BUY
-            else (resting_party, incoming_party)
-        )
-
-        await _settle_fill(session, instrument=instrument, fill=fill, buyer=buyer, seller=seller)
-
-        new_filled = resting_order.filled_quantity + fill.quantity
-        new_status = (
-            OrderStatus.FILLED if new_filled == resting_order.quantity
-            else OrderStatus.PARTIALLY_FILLED
-        )
-        assert_can_transition(resting_order.status, new_status)
-        resting_order.filled_quantity = new_filled
-        resting_order.status = new_status
-
-    # --- 5. the incoming order's own final state -----------------------------
+    # --- 4. save the incoming order in its final state ---------------------
+    # Before settling, because every Trade row has a foreign key to this order.
+    # Its final state is already known: match() has decided every fill. If a
+    # fill then fails to settle, the caller's rollback removes this row too.
     filled_quantity = sum(f.quantity for f in result.fills)
     if order_type is OrderType.MARKET:
         # A market order is never OPEN and never PARTIALLY_FILLED (rule 5,
@@ -366,6 +345,30 @@ async def place_order(
     )
     session.add(order)
     await session.flush()  # assigns order.sequence via Identity()
+
+    # --- 5. settle every fill, update every resting order it touched --------
+    for fill in result.fills:
+        resting_id = fill.sell_order_id if side is OrderSide.BUY else fill.buy_order_id
+        resting_order = resting_by_id[resting_id]
+        resting_party = (
+            resting_order.owner_id, resting_order.cash_account_id, resting_order.position_account_id
+        )
+        incoming_party = (owner_id, cash_account_id, position_account.id)
+        buyer, seller = (
+            (incoming_party, resting_party) if side is OrderSide.BUY
+            else (resting_party, incoming_party)
+        )
+
+        await _settle_fill(session, instrument=instrument, fill=fill, buyer=buyer, seller=seller)
+
+        new_filled = resting_order.filled_quantity + fill.quantity
+        new_status = (
+            OrderStatus.FILLED if new_filled == resting_order.quantity
+            else OrderStatus.PARTIALLY_FILLED
+        )
+        assert_can_transition(resting_order.status, new_status)
+        resting_order.filled_quantity = new_filled
+        resting_order.status = new_status
 
     _emit(
         session,

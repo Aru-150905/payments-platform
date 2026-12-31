@@ -8,6 +8,7 @@ request — the exact opposite of what a queue is for.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -95,11 +96,19 @@ async def publish(topic: str, event: EventEnvelope) -> None:
         raise CircuitOpenError("kafka producer circuit is open; broker considered unavailable")
 
     try:
-        await _producer.send_and_wait(
-            topic,
-            key=event.aggregate_id,
-            value=json.loads(event.model_dump_json()),
-        )
+        # aiokafka never gives up on a message when enable_idempotence is on, so
+        # with no broker this call would wait forever and the breaker below
+        # would never record a failure.
+        #
+        # A message that times out stays in aiokafka's buffer and may still be
+        # delivered later, as well as the relay's retry. That duplicate is
+        # safe: both copies carry the same event_id, which consumers dedup on.
+        async with asyncio.timeout(settings.kafka_publish_timeout_s):
+            await _producer.send_and_wait(
+                topic,
+                key=event.aggregate_id,
+                value=json.loads(event.model_dump_json()),
+            )
     except Exception:
         _breaker.record_failure()
         raise

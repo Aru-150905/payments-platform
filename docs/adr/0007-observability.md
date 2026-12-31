@@ -103,6 +103,14 @@ was picked deliberately over e.g. requiring N consecutive half-open successes
 concurrent trial-request problem a stricter half-open policy would be
 guarding against here.
 
+**Correction: the breaker needs a publish timeout.** The text above assumes a
+publish to a dead broker fails after `aiokafka`'s timeout. With
+`enable_idempotence=True` it never does: `aiokafka` keeps retrying for ever, so
+`publish()` hung, no failure was recorded, and the breaker stayed CLOSED for a
+whole 150-second outage. `publish()` now gives up after
+`kafka_publish_timeout_s` (10s). A timed-out event may still be delivered later
+as well as retried; consumers already dedup on `event_id`, so that is safe.
+
 ## Decision 3: four metrics, and why consumer lag is the one that matters
 
 1. **`http_requests_total{method,route,status}`** (counter) — request volume

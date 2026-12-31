@@ -29,6 +29,9 @@ from app.services import read_model
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("read_model_consumer")
 
+# Pause after a failed poll cycle, so a dead broker is not hammered.
+ERROR_BACKOFF_S = 2
+
 
 async def handle(event: EventEnvelope) -> None:
     """
@@ -155,7 +158,16 @@ async def run() -> None:
         while not stopping.is_set():
             # getmany()'s own timeout_ms inside drain_once() already paces
             # this; an idle topic just means an empty batch every second.
-            await drain_once(consumer)
+            try:
+                await drain_once(consumer)
+            except Exception:
+                # Kafka being unreachable must not kill this process: nothing
+                # restarts it locally, and the read model would go stale until
+                # someone noticed. Same shape as the relay's loop. An event
+                # handled but not committed is delivered again, and handle()
+                # dedups it.
+                log.exception("poll cycle failed; backing off")
+                await asyncio.sleep(ERROR_BACKOFF_S)
     finally:
         await consumer.stop()
         log.info("read-model consumer stopped")

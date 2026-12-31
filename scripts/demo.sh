@@ -7,6 +7,9 @@ set -euo pipefail
 # accounts that no longer relate to it — idempotency working correctly, but
 # making the demo prove nothing on any run after the first.
 KEY="demo-$(date +%s)-$RANDOM"
+# Same reason for the owners: (owner, name, currency) is unique, so fixed owner
+# ids would make every run after the first fail with a 409.
+RUN="$(date +%s)-$RANDOM"
 API=${API:-http://localhost:8000}
 # Every route but /health/* and /metrics requires this — see ADR 0007
 # Decision 4. Override with a real value via API_KEY= if api_key was changed
@@ -15,9 +18,9 @@ API_KEY=${API_KEY:-dev-local-key}
 AUTH=(-H "X-API-Key: $API_KEY")
 
 payer=$(curl -sX POST $API/accounts "${AUTH[@]}" -H 'content-type: application/json' \
-  -d '{"owner_id":"user_1","name":"wallet","currency":"INR","allow_negative":true}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+  -d "{\"owner_id\":\"user-$RUN\",\"name\":\"wallet\",\"currency\":\"INR\",\"allow_negative\":true}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
 payee=$(curl -sX POST $API/accounts "${AUTH[@]}" -H 'content-type: application/json' \
-  -d '{"owner_id":"merchant_1","name":"wallet","currency":"INR"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+  -d "{\"owner_id\":\"merchant-$RUN\",\"name\":\"wallet\",\"currency\":\"INR\"}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
 
 echo "payer=$payer payee=$payee"
 
