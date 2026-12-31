@@ -110,7 +110,7 @@ up when Kafka returns.
 ```bash
 pip install -r requirements-dev.txt
 pytest -q                 # 143 unit tests, no database or Kafka required
-pytest -q -m integration  # 44 integration tests, need the compose stack migrated and seeded
+pytest -q -m integration  # 72 integration tests, need the compose stack migrated and seeded
 ruff check .
 ```
 

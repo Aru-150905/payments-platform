@@ -15,12 +15,16 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import BillShare, BillShareStatus, BillSplit, SplitGroup
+from app.db.models import BillShare, BillShareStatus, BillSplit, GroupSettlement, SplitGroup
 from app.services import payments
 
 
 class BillSplitError(Exception):
     pass
+
+
+class SettledViaGroup(BillSplitError):
+    """This share's group has started settling up, so it is paid there."""
 
 
 async def create_bill_split(
@@ -115,6 +119,23 @@ async def create_bill_split(
     return split
 
 
+async def groups_settling_up(
+    session: AsyncSession, group_ids: set[uuid.UUID]
+) -> set[uuid.UUID]:
+    """Which of these groups have paid at least one settle-up transfer."""
+    if not group_ids:
+        return set()
+    return set(
+        (
+            await session.execute(
+                select(GroupSettlement.group_id)
+                .where(GroupSettlement.group_id.in_(group_ids))
+                .distinct()
+            )
+        ).scalars()
+    )
+
+
 async def settle_share(
     session: AsyncSession, *, share_id: uuid.UUID, idempotency_key: str
 ) -> BillShare:
@@ -123,6 +144,11 @@ async def settle_share(
     payer — same idempotency machinery, same ledger invariants, same
     authorize+capture flow as any other payment in this system. Nothing
     bill-split-specific happens to the ledger at all.
+
+    Refused once the share's group has paid any settle-up transfer. Those
+    transfers net many shares together, so from then on nobody can say whether
+    THIS share is still unpaid, and paying it could charge someone twice. The
+    group's own plan stays correct either way. See ADR 0014 Decision 5.
     """
     share = (
         await session.execute(select(BillShare).where(BillShare.id == share_id).with_for_update())
@@ -135,6 +161,21 @@ async def settle_share(
     split = await session.get(BillSplit, share.bill_split_id)
     if split is None:
         raise BillSplitError(f"bill split {share.bill_split_id} not found")
+
+    if split.group_id is not None:
+        # The lock split_groups.settle_transfer() also takes, so the same debt
+        # cannot be paid here and there at the same moment.
+        await session.get(SplitGroup, split.group_id, with_for_update=True)
+        if await groups_settling_up(session, {split.group_id}):
+            raise SettledViaGroup(
+                "this group has started settling up; pay from the group's settle-up plan"
+            )
+
+    # An unsettled share has never had a payment, so a key that already has
+    # one belongs to something else. create_and_authorize() would hand that
+    # other payment back, and this share would be marked paid by it.
+    if await payments.get_by_key(session, idempotency_key) is not None:
+        raise payments.IdempotencyKeyReused("this Idempotency-Key was used for another payment")
 
     payment = await payments.create_and_authorize(
         session,

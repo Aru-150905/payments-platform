@@ -11,12 +11,13 @@ import uuid
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import require_api_key
 from app.db.base import get_session
 from app.db.models import SplitGroup
-from app.services import ledger, payments, split_groups
+from app.services import ledger, limits, payments, split_groups
 
 router = APIRouter(dependencies=[Depends(require_api_key)])
 
@@ -160,9 +161,17 @@ async def settle_transfer(
                 amount_minor=body.amount_minor,
                 idempotency_key=idempotency_key,
             )
+    except (split_groups.NothingToSettle, payments.IdempotencyKeyReused) as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except IntegrityError as exc:
+        # Retries in one group queue on its lock, so losing the race for a key
+        # means it went to a payment outside this group.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "this Idempotency-Key was used for another payment"
+        ) from exc
     except split_groups.SplitGroupError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    except ledger.InsufficientFunds as exc:
+    except (ledger.InsufficientFunds, limits.SpendingLimitExceeded) as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
     except (ledger.LedgerError, payments.PaymentError) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc

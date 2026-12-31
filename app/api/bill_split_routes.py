@@ -77,14 +77,20 @@ class BillSplitOut(BaseModel):
     total_minor: int
     currency: str
     group_id: uuid.UUID | None
+    # True once the group has started settling up: open shares are then paid
+    # from the group's plan, and settling one directly is refused.
+    settles_via_group: bool
     shares: list[BillShareOut]
 
     @classmethod
-    def of(cls, split: BillSplit, shares: list[BillShare]) -> BillSplitOut:
+    def of(
+        cls, split: BillSplit, shares: list[BillShare], *, settles_via_group: bool
+    ) -> BillSplitOut:
         return cls(
             id=split.id, payer_account_id=split.payer_account_id,
             description=split.description, total_minor=split.total_minor,
             currency=split.currency, group_id=split.group_id,
+            settles_via_group=settles_via_group,
             shares=[BillShareOut.of(s) for s in shares],
         )
 
@@ -188,7 +194,10 @@ async def create_bill_split(
     shares = (
         await session.execute(select(BillShare).where(BillShare.bill_split_id == split.id))
     ).scalars().all()
-    return BillSplitOut.of(split, list(shares))
+    settling = await bill_splits.groups_settling_up(
+        session, {split.group_id} if split.group_id else set()
+    )
+    return BillSplitOut.of(split, list(shares), settles_via_group=split.group_id in settling)
 
 
 @router.get("/bill-splits", response_model=list[BillSplitOut])
@@ -211,7 +220,15 @@ async def list_bill_splits(session: AsyncSession = Depends(get_session)):
         for share in all_shares:
             shares_by_split[share.bill_split_id].append(share)
 
-    return [BillSplitOut.of(split, shares_by_split[split.id]) for split in rows]
+    settling = await bill_splits.groups_settling_up(
+        session, {split.group_id for split in rows if split.group_id}
+    )
+    return [
+        BillSplitOut.of(
+            split, shares_by_split[split.id], settles_via_group=split.group_id in settling
+        )
+        for split in rows
+    ]
 
 
 @router.post("/bill-splits/shares/{share_id}/settle", response_model=BillShareOut)
@@ -225,6 +242,12 @@ async def settle_share(
             share = await bill_splits.settle_share(
                 session, share_id=share_id, idempotency_key=idempotency_key
             )
+    except (bill_splits.SettledViaGroup, payments.IdempotencyKeyReused) as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except IntegrityError as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "this Idempotency-Key was used for another payment"
+        ) from exc
     except bill_splits.BillSplitError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except (ledger.InsufficientFunds, limits.SpendingLimitExceeded) as exc:

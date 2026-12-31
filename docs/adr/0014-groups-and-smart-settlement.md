@@ -128,13 +128,37 @@ they stay exactly as informative history of the original splits.
 **Consequence:** `POST /groups/{id}/settle` is the one place a transfer
 actually gets paid — it authorizes and captures an ordinary `Payment` AND
 writes the `GroupSettlement` row in the same transaction, so the two can
-never exist independently. It's also idempotency-key-safe the same way
-every other write endpoint in this codebase is: a retried key returns the
-same payment (`payments.create_and_authorize()`'s existing guarantee), and
-a check against `GroupSettlement.payment_id` stops that retry from
-recording — or capturing — the same settlement twice. See
-`tests/integration/test_groups.py`'s two settlement regression tests, one
-per bug this decision closes.
+never exist independently. A retry with the same key returns the original
+settlement; a key that belongs to any other payment is refused with a 409.
+
+## Decision 5: a debt is paid at most once, and a group that starts settling up finishes there
+
+A group debt can be paid from two places: its individual share, or the
+group's settle-up plan. The first version checked neither against the other,
+nor against what was owed, so paying in both places, or clicking twice,
+charged the debtor twice.
+
+- **A transfer can't exceed what is owed.** `settle_transfer()` recomputes the
+  balances under a row lock on the group and refuses anything larger than the
+  payer owes or the payee is owed.
+- **Shares close once the group starts settling.** After the first transfer,
+  `settle_share()` returns 409 for that group's shares, and the console points
+  to the Groups tab instead.
+- **All accounts are locked up front.** `create_and_authorize()` locks payer,
+  payee and clearing in one fixed order. Before, two members paying each other
+  at the same moment could deadlock.
+
+**Rejected alternative:** working out which shares a transfer covered and
+closing only those. Decision 4 is the reason: the mapping is N:M, so any
+answer would be a guess about whose debt was paid.
+
+**Consequence:** once a group has made a transfer, someone who wants to pay
+one particular bill has to follow the group's plan instead.
+
+`tests/integration/test_settlement_safety.py` has one test per bug.
+`test_settlement_stress.py` runs seeded random groups with share payments,
+transfers, double clicks and retries all at once, and checks the result
+against an independent model of who owes what.
 
 ## Consequences (overall)
 

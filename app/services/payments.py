@@ -34,6 +34,10 @@ class PaymentError(Exception):
     pass
 
 
+class IdempotencyKeyReused(PaymentError):
+    """The key already belongs to a payment made for something else."""
+
+
 class ConcurrentModification(PaymentError):
     pass
 
@@ -85,6 +89,33 @@ async def validate_transfer_accounts(
                 f"{label} account is denominated in {account.currency}, "
                 f"payment currency is {currency}"
             )
+
+
+async def get_by_key(session: AsyncSession, idempotency_key: str) -> Payment | None:
+    return (
+        await session.execute(
+            select(Payment).where(Payment.idempotency_key == idempotency_key)
+        )
+    ).scalar_one_or_none()
+
+
+async def _lock_accounts(session: AsyncSession, account_ids: set[uuid.UUID]) -> None:
+    """Lock every account a payment touches, once, in ledger.post()'s order.
+
+    ledger.post() locks in a fixed order, but only for its own postings.
+    Authorizing locks payer + clearing and capturing locks clearing + payee,
+    so doing both in one transaction (every settle and subscription charge)
+    takes the payee's lock late and out of order: x paying y while y pays x
+    deadlocks. Inserting the payment first is no better, because its foreign
+    keys take shared locks on both accounts that ledger.post() then has to
+    upgrade. Taking all the locks up front rules out both.
+    """
+    await session.execute(
+        select(Account.id)
+        .where(Account.id.in_(account_ids))
+        .order_by(Account.id)
+        .with_for_update()
+    )
 
 
 async def _clearing_account(session: AsyncSession, currency: str) -> Account:
@@ -154,11 +185,7 @@ async def create_and_authorize(
     cannot tell a lost response from a lost request, so the server has to be
     the one that makes retrying safe.
     """
-    existing = (
-        await session.execute(
-            select(Payment).where(Payment.idempotency_key == idempotency_key)
-        )
-    ).scalar_one_or_none()
+    existing = await get_by_key(session, idempotency_key)
     if existing is not None:
         return existing
 
@@ -173,6 +200,12 @@ async def create_and_authorize(
         currency=currency,
     )
 
+    clearing = await _clearing_account(session, currency)
+    await _lock_accounts(session, {payer_account_id, payee_account_id, clearing.id})
+
+    # Checked under the payer's lock, so two payments at once cannot both fit
+    # under a limit that only has room for one.
+    #
     # Checked before anything is added to the session: a limit rejection
     # should cost nothing — no row written, nothing to roll back — the same
     # reasoning app/api/routes.py's PaymentIn validator uses for rejecting a
@@ -202,8 +235,6 @@ async def create_and_authorize(
     # every other error from this function already does (InsufficientFunds,
     # LedgerError). The caller reads back the winning payment afterward.
     await session.flush()
-
-    clearing = await _clearing_account(session, currency)
 
     await ledger.post(
         session,

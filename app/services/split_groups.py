@@ -23,7 +23,6 @@ from app.db.models import (
     BillShareStatus,
     BillSplit,
     GroupSettlement,
-    PaymentStatus,
     SplitGroup,
     SplitGroupMember,
 )
@@ -33,6 +32,10 @@ from app.services import payments
 
 class SplitGroupError(Exception):
     pass
+
+
+class NothingToSettle(SplitGroupError):
+    """The debt is smaller than the transfer, or already paid."""
 
 
 async def create_group(
@@ -195,41 +198,66 @@ async def settle_transfer(
     the matching GroupSettlement row would reproduce the exact bug this
     table exists to prevent (see GroupSettlement's docstring).
 
+    Pays at most what is owed right now. The plan on someone's screen can be
+    out of date (a second click, another member settling first), so the
+    balances are worked out again under a lock on the group, which makes
+    settlements in one group happen one at a time.
+
     Returns the Payment's id.
     """
-    group = await session.get(SplitGroup, group_id)
+    group = await session.get(SplitGroup, group_id, with_for_update=True)
     if group is None:
         raise SplitGroupError(f"group {group_id} not found")
 
-    currency = await _group_currency(session, group_id)
+    # A retry returns the original result, and has to be recognised before
+    # the balance check: by now the debt it paid is gone. The key must belong
+    # to this exact transfer. Any other payment under it moved some other
+    # amount, and recording this debt as paid by it would invent money.
+    existing = await payments.get_by_key(session, idempotency_key)
+    if existing is not None:
+        recorded = (
+            await session.execute(
+                select(GroupSettlement).where(
+                    GroupSettlement.payment_id == existing.id,
+                    GroupSettlement.group_id == group_id,
+                    GroupSettlement.debtor_account_id == debtor_account_id,
+                    GroupSettlement.creditor_account_id == creditor_account_id,
+                    GroupSettlement.amount_minor == amount_minor,
+                )
+            )
+        ).scalar_one_or_none()
+        if recorded is None:
+            raise payments.IdempotencyKeyReused(
+                "this Idempotency-Key was used for another payment"
+            )
+        return existing.id
+
+    balances = await group_net_balances(session, group_id)
+    owes = max(-balances.get(debtor_account_id, 0), 0)
+    is_owed = max(balances.get(creditor_account_id, 0), 0)
+    if amount_minor > min(owes, is_owed):
+        raise NothingToSettle(
+            f"cannot settle {amount_minor}: the payer owes {owes} in this group "
+            f"and the payee is owed {is_owed}"
+        )
+
     payment = await payments.create_and_authorize(
         session,
         idempotency_key=idempotency_key,
         payer_account_id=debtor_account_id,
         payee_account_id=creditor_account_id,
         amount_minor=amount_minor,
-        currency=currency,
+        currency=await _group_currency(session, group_id),
     )
-    # create_and_authorize() is itself idempotent — a retried key returns
-    # the SAME payment rather than raising. Without this check, that retry
-    # would add a SECOND GroupSettlement row for one real payment, double-
-    # counting the debt as paid twice in every later balance calculation.
-    already_recorded = (
-        await session.execute(
-            select(GroupSettlement).where(GroupSettlement.payment_id == payment.id)
+    await payments.capture(session, payment.id)
+    session.add(
+        GroupSettlement(
+            group_id=group_id,
+            payment_id=payment.id,
+            debtor_account_id=debtor_account_id,
+            creditor_account_id=creditor_account_id,
+            amount_minor=amount_minor,
         )
-    ).scalar_one_or_none()
-    if already_recorded is None:
-        if payment.status != PaymentStatus.CAPTURED:
-            await payments.capture(session, payment.id)
-        session.add(
-            GroupSettlement(
-                group_id=group_id,
-                payment_id=payment.id,
-                debtor_account_id=debtor_account_id,
-                creditor_account_id=creditor_account_id,
-                amount_minor=amount_minor,
-            )
-        )
-        await session.flush()
+    )
+    await session.flush()
     return payment.id

@@ -860,6 +860,8 @@ function renderSplits() {
             ${money(share.share_minor)}
             ${share.status === "settled"
               ? `<span class="badge ok">settled</span>`
+              : s.settles_via_group
+              ? `<span class="hint">settle in Groups</span>`
               : `<button class="btn small" data-settle-share="${share.id}">Settle</button>`}
           </span>
         </div>
@@ -1112,9 +1114,11 @@ $("#group-settlement-body").addEventListener("click", async (e) => {
     const group = groups.find((g) => g.id === selectedGroupId);
     renderGroupBalances(group, settlement);
     renderGroupSettlement(settlement);
-    await Promise.all([loadAccounts(), loadPayments()]);
+    await Promise.all([loadAccounts(), loadPayments(), loadSplits()]);
   } catch (err) {
     toast(err.message, "error");
+    // The plan on screen may be out of date, which is why it was refused.
+    if (selectedGroupId) await openGroup(selectedGroupId);
   }
 });
 
