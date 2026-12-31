@@ -28,8 +28,11 @@ ledger. Python, FastAPI, PostgreSQL, Kafka and Redis.
 
 ## Run
 
+Needs Docker and Python 3.12, the version CI uses. The pinned packages do not
+install on 3.15.
+
 ```bash
-python -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
 
@@ -104,8 +107,8 @@ up when Kafka returns.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q                 # 97 unit tests, no database or Kafka required
-pytest -q -m integration  # 24 integration tests, need the compose stack migrated and seeded
+pytest -q                 # 99 unit tests, no database or Kafka required
+pytest -q -m integration  # 26 integration tests, need the compose stack migrated and seeded
 ruff check .
 ```
 
