@@ -1,21 +1,30 @@
 # payments-platform
 
-<!-- Replace <you> with your GitHub username once the repo is pushed. -->
-![ci](https://github.com/<you>/payments-platform/actions/workflows/ci.yml/badge.svg)
+[![ci](https://github.com/Aru-150905/payments-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Aru-150905/payments-platform/actions/workflows/ci.yml)
 
-A modular-monolith payments and (later) trading backend built on a shared
-double-entry ledger. Python + FastAPI + PostgreSQL + Kafka.
+A modular-monolith payments and trading backend built on a shared double-entry
+ledger. Python, FastAPI, PostgreSQL, Kafka and Redis.
+
+- **Money can't go missing:** every transaction's ledger entries sum to zero in
+  each currency, and a reconciliation job checks stored balances against the ledger.
+- **Retries are safe:** creating a payment or an order needs an
+  `Idempotency-Key`, enforced by a unique index.
+- **A Kafka outage can't fail a payment:** events are saved to PostgreSQL in the
+  same transaction and published afterwards (transactional outbox).
+- **Trading uses the same ledger:** orders match by price, then time, and trades
+  settle as ledger entries.
 
 ## Status
 
-- **M1** — compose stack (Postgres, Redis, Kafka KRaft, Kafka UI), event envelope, producer, consumer.
-- **M2** — ledger core: double-entry schema, payment state machine, idempotency,
-  transactional outbox, outbox relay, idempotent consumer, Alembic migrations. **← you are here**
-- **M3** — retries with exponential backoff, DLQ topic, replay tool.
-- **M4** — read model projected from the event stream, reconciliation job.
-- **M5** — Redis rate limiter / circuit breaker / distributed lock, k6 load tests, Prometheus + Grafana.
-- **M6** — trading module (order state machine, price-time-priority matcher, trades settling into the ledger).
-- **M7** — AWS deploy, IaC, CI/CD, ADRs.
+| Milestone | What it covers | State |
+|---|---|---|
+| M1 | Compose stack, event envelope, producer, consumer | Done |
+| M2 | Double-entry ledger, payment state machine, idempotency, transactional outbox and relay | Done |
+| M3 | Consumer retries with backoff, dead-letter queue, replay tool | **Not built yet**; the `payments.dlq.v1` topic exists but nothing writes to it |
+| M4 | Read model built from the event stream, balance reconciliation, `processed_events` retention | Done |
+| M5 | Redis rate limiter, producer circuit breaker, API key auth, k6 load tests, Prometheus and Grafana | Done |
+| M6 | Trading: instruments, orders, matching engine, trades settling into the ledger | Done |
+| M7 | Dockerfile, Terraform for AWS and Redpanda Cloud, CI/CD workflows, runbook | Written; `terraform apply` is deliberately left out, see [`infra/terraform`](infra/terraform/README.md) |
 
 ## Run
 
@@ -41,10 +50,19 @@ make worker    # Kafka -> read model
 Then:
 
 ```bash
-make demo      # end-to-end: accounts, payment, idempotent retry, capture, 409
+make demo                      # accounts, payment, idempotent retry, capture, 409
+bash scripts/demo_trading.sh   # instrument, crossing orders, trade settled in the ledger
 ```
 
-Kafka UI: http://localhost:8080 — watch `payments.payment.v1` fill up.
+Optional extras:
+
+| Command | What you get |
+|---|---|
+| `make web` | A local web console at http://localhost:5500 (needs `make api`) |
+| `make ui` | Kafka UI at http://localhost:8080, to watch `payments.payment.v1` fill up |
+| `make observability` | Prometheus at http://localhost:9090 and Grafana at http://localhost:3000 |
+| `make reconcile` | Checks stored balances against the ledger |
+| `make load-test` | k6 load test (needs `make api` and k6 installed) |
 
 ## Architecture
 
@@ -85,36 +103,47 @@ up when Kafka returns.
 ## Tests
 
 ```bash
-pytest -q          # 17 unit tests, no database or Kafka required
+pip install -r requirements-dev.txt
+pytest -q                 # 97 unit tests, no database or Kafka required
+pytest -q -m integration  # 24 integration tests, need the compose stack migrated and seeded
 ruff check .
 ```
 
-The ledger invariants and the payment state machine are pure functions on
-purpose, so the rules that matter most are tested in under a second and run on
-every push. Integration tests against the compose stack arrive in M3 as a
-separate, slower CI job.
+The ledger invariants, the state machines and the order matcher are pure
+functions on purpose, so the rules that matter most are tested in seconds.
+CI runs both suites on every push to `main` and on every pull request.
 
 ## Design decisions
 
-See [`docs/adr/`](docs/adr/) — Kafka over RabbitMQ, the transactional outbox,
-modular monolith over microservices, and integer money.
+Each decision record says what was rejected and why:
+
+- [0001: Kafka over RabbitMQ](docs/adr/0001-kafka-over-rabbitmq.md)
+- [0002: Transactional outbox](docs/adr/0002-transactional-outbox.md)
+- [0003: Modular monolith, not microservices](docs/adr/0003-modular-monolith.md)
+- [0004: Money as integer minor units](docs/adr/0004-integer-minor-units.md)
+- [0005: Integration test isolation](docs/adr/0005-integration-test-isolation.md)
+- [0006: Read model from the event stream](docs/adr/0006-read-model-projection.md)
+- [0007: Rate limiting, circuit breaking, metrics and auth](docs/adr/0007-observability.md)
+- [0008: Matching engine](docs/adr/0008-matching-engine.md)
+- [0009: Deployment](docs/adr/0009-deployment.md)
+
+For operations, see the [runbook](docs/runbook.md).
 
 ## Invariants worth stating out loud
 
-1. `SUM(ledger_entries.amount_minor)` over any `transaction_id` is exactly 0.
+1. `SUM(ledger_entries.amount_minor)` over any `transaction_id` is exactly 0
+   in each currency.
 2. `balances.balance_minor` equals `SUM(ledger_entries.amount_minor)` for that
-   account. M4's reconciliation job verifies this and alarms on drift.
+   account. `make reconcile` verifies this and reports any drift.
 3. Ledger entries are append-only. Corrections are reversing transactions.
 4. Money is BIGINT minor units. No floats anywhere.
-5. Every write endpoint is idempotent, enforced by a unique index, not by an
-   application-level "check then insert".
+5. Creating a payment or an order is idempotent, enforced by a unique index,
+   not by an application-level "check then insert".
 
 ## Known gaps
 
-| Gap | Fixed in |
-|---|---|
-| Failed events are logged and dropped | M3 |
-| Relay polls every 500ms instead of LISTEN/NOTIFY | M3 |
-| No schema registry; payloads are free-form JSON | M4 |
-| `processed_events` grows forever, no retention job | M4 |
-| No auth on any endpoint | M5 |
+- **Failed events are logged and skipped.** Retries and the dead-letter queue
+  are M3, which isn't built yet.
+- The relay polls every 500 ms when idle instead of using LISTEN/NOTIFY.
+- There is no schema registry; event payloads are free-form JSON.
+- Auth is a single static API key, with no per-user identity or permissions.
