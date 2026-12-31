@@ -57,6 +57,24 @@ async def create_bill_split(
             f"shares sum to {total_shares}, but the bill total is {total_minor}"
         )
 
+    # All referenced accounts must exist before anything is written — same
+    # reasoning as payments.validate_transfer_accounts(): a bogus account id
+    # in any share would otherwise survive to the accounts.id foreign key,
+    # which the idempotency-race except clause in
+    # app/api/bill_split_routes.py mishandles as a raw 500 (it expects an
+    # IntegrityError to mean "someone else already inserted this," not "this
+    # insert can never succeed"). Not a currency check — a split's currency
+    # is bookkeeping only until a share is settled, at which point
+    # settle_share() below goes through the ordinary Payment path and gets
+    # that validation for free.
+    all_account_ids = {payer_account_id, *shares.keys()}
+    found = await payments.accounts_by_id(session, all_account_ids)
+    missing = all_account_ids - found.keys()
+    if missing:
+        raise BillSplitError(
+            f"account(s) not found: {', '.join(str(m) for m in sorted(missing, key=str))}"
+        )
+
     split = BillSplit(
         idempotency_key=idempotency_key,
         payer_account_id=payer_account_id,

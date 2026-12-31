@@ -184,12 +184,15 @@ class AccountLimitOut(BaseModel):
 async def set_account_limit(
     account_id: uuid.UUID, body: AccountLimitIn, session: AsyncSession = Depends(get_session)
 ):
-    async with session.begin():
-        await limits.set_limit(
-            session, account_id=account_id,
-            daily_limit_minor=body.daily_limit_minor,
-            monthly_limit_minor=body.monthly_limit_minor,
-        )
+    try:
+        async with session.begin():
+            await limits.set_limit(
+                session, account_id=account_id,
+                daily_limit_minor=body.daily_limit_minor,
+                monthly_limit_minor=body.monthly_limit_minor,
+            )
+    except limits.AccountNotFound as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     return await get_account_limit(account_id, session)
 
 

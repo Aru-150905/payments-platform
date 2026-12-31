@@ -46,6 +46,27 @@ async def create_subscription(
     if existing is not None:
         return existing
 
+    # Same reasoning as payments.validate_transfer_accounts(): without this,
+    # a subscription with a bogus or mismatched-currency account survives
+    # creation (the accounts.id foreign key catches it, but as a raw
+    # IntegrityError the idempotency-race except clause below mishandles),
+    # then poisons every scheduler tick it's due in — charge_due() only
+    # catches InsufficientFunds/SpendingLimitExceeded, so anything else
+    # raised mid-batch rolls back every OTHER due subscription's charge in
+    # the same tick, forever, every interval, until someone notices.
+    accounts = await payments.accounts_by_id(
+        session, {payer_account_id, payee_account_id}
+    )
+    for label, account_id in (("payer", payer_account_id), ("payee", payee_account_id)):
+        account = accounts.get(account_id)
+        if account is None:
+            raise SubscriptionError(f"{label} account {account_id} not found")
+        if account.currency != currency:
+            raise SubscriptionError(
+                f"{label} account is denominated in {account.currency}, "
+                f"subscription currency is {currency}"
+            )
+
     now = datetime.now(UTC)
     subscription = Subscription(
         idempotency_key=idempotency_key,
@@ -134,11 +155,25 @@ async def charge_due(session: AsyncSession, subscription: Subscription) -> bool:
         # payment's shipment does, so there is nothing for a hold period to
         # buy here.
         await payments.capture(session, payment.id)
-    except (ledger.InsufficientFunds, limits.SpendingLimitExceeded):
-        # Both are "couldn't collect this cycle," not "something is broken"
-        # — a paused account should get the same dunning-style treatment
-        # (retry on schedule, pause after N misses) whether the payer ran
-        # out of money or is over a spend cap they set for themselves.
+    except (ledger.LedgerError, payments.PaymentError, limits.SpendingLimitExceeded):
+        # Every payment-level failure is "couldn't collect this cycle," not
+        # "something is broken" — InsufficientFunds and SpendingLimitExceeded
+        # are the common cases. SpendingLimitExceeded is listed explicitly
+        # because it is its own Exception subclass, not a LedgerError or a
+        # PaymentError (see app/services/limits.py) — the other two are
+        # caught via their base classes on purpose, so this except clause
+        # also covers whatever new PaymentError/LedgerError subclass gets
+        # added later without needing to come back and edit this line.
+        # app/events/subscription_scheduler.py's tick() charges every due
+        # subscription in ONE transaction; a narrower except here that only
+        # covers the two expected failures means anything else (a stale
+        # account reference, a future currency-mismatch bug, whatever) is an
+        # unhandled exception that propagates out of this loop, rolls back
+        # the WHOLE tick — including every other subscription already
+        # successfully charged in it — and repeats next interval, forever,
+        # since the poisoned subscription never advances past this cycle.
+        # One subscription's problem must never be able to block every other
+        # subscription's billing.
         success = False
 
     new_status, new_failure_count, new_next_run_at = next_state_after_charge(

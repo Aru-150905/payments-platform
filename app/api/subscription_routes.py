@@ -80,6 +80,8 @@ async def create_subscription(
             )
         ).scalar_one()
         return SubscriptionOut.of(existing)
+    except subscriptions.SubscriptionError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     return SubscriptionOut.of(subscription)
 
 

@@ -42,6 +42,51 @@ class ConcurrentModification(PaymentError):
 # helpers
 # --------------------------------------------------------------------------
 
+async def accounts_by_id(
+    session: AsyncSession, account_ids: set[uuid.UUID]
+) -> dict[uuid.UUID, Account]:
+    """Pure lookup, no raising — callers decide what a miss means for them.
+    Shared by payments/subscriptions/bill_splits so "does this account
+    exist" is answered the same way (and BEFORE any row referencing it is
+    inserted) everywhere a client-supplied account id is accepted. Without
+    this, a bogus id survives past validation, hits the accounts.id foreign
+    key at flush time, and the generic `except IntegrityError` every one of
+    these routes already has for the idempotency-key race (two concurrent
+    requests, same key) catches that too — then tries to read back "the
+    request that won," finds no row (the insert never happened), and raises
+    an unhandled NoResultFound. A malformed request should be a clean 400,
+    not that."""
+    rows = (
+        await session.execute(select(Account).where(Account.id.in_(account_ids)))
+    ).scalars().all()
+    return {a.id: a for a in rows}
+
+
+async def validate_transfer_accounts(
+    session: AsyncSession,
+    *,
+    payer_account_id: uuid.UUID,
+    payee_account_id: uuid.UUID,
+    currency: str,
+) -> None:
+    """Both accounts exist and are denominated in `currency`. Raises
+    PaymentError (not a currency-balance UnbalancedTransaction from deep
+    inside ledger.post()) so the caller gets a message about ITS mistake —
+    "payer account is in USD, payment currency is INR" — not the ledger's
+    internal "postings do not net to zero within each currency/instrument"
+    that a client has no way to act on."""
+    accounts = await accounts_by_id(session, {payer_account_id, payee_account_id})
+    for label, account_id in (("payer", payer_account_id), ("payee", payee_account_id)):
+        account = accounts.get(account_id)
+        if account is None:
+            raise PaymentError(f"{label} account {account_id} not found")
+        if account.currency != currency:
+            raise PaymentError(
+                f"{label} account is denominated in {account.currency}, "
+                f"payment currency is {currency}"
+            )
+
+
 async def _clearing_account(session: AsyncSession, currency: str) -> Account:
     account = (
         await session.execute(
@@ -116,6 +161,17 @@ async def create_and_authorize(
     ).scalar_one_or_none()
     if existing is not None:
         return existing
+
+    # Same "cost nothing on rejection" reasoning as the limit check below,
+    # applied to the accounts themselves: both must exist and match this
+    # payment's currency before anything is written. See
+    # validate_transfer_accounts()'s docstring for the 500 this replaces.
+    await validate_transfer_accounts(
+        session,
+        payer_account_id=payer_account_id,
+        payee_account_id=payee_account_id,
+        currency=currency,
+    )
 
     # Checked before anything is added to the session: a limit rejection
     # should cost nothing — no row written, nothing to roll back — the same

@@ -14,7 +14,11 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import AccountLimit, Payment, PaymentStatus
+from app.db.models import Account, AccountLimit, Payment, PaymentStatus
+
+
+class AccountNotFound(Exception):
+    pass
 
 
 class SpendingLimitExceeded(Exception):
@@ -122,6 +126,14 @@ async def set_limit(
     column set, so that case deletes the row instead of writing one the
     database would reject anyway.
     """
+    # Same shape of bug as payments/subscriptions/bill_splits: without this,
+    # a nonexistent account_id survives to account_limits.account_id's
+    # foreign key and comes back as a raw, unhandled IntegrityError — this
+    # endpoint has no idempotency-key race to conflate it with, so it was
+    # an even more direct 500 than those.
+    if await session.get(Account, account_id) is None:
+        raise AccountNotFound(f"account {account_id} not found")
+
     account_limit = await session.get(AccountLimit, account_id)
     if daily_limit_minor is None and monthly_limit_minor is None:
         if account_limit is not None:
