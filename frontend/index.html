@@ -8,12 +8,6 @@
 </head>
 <body>
 
-  <div class="bg-blobs" aria-hidden="true">
-    <span class="blob blob-a"></span>
-    <span class="blob blob-b"></span>
-    <span class="blob blob-c"></span>
-  </div>
-
   <div class="topbar">
     <h1><span id="status-dot" class="dot"></span>payments-platform</h1>
     <div class="key-field">
@@ -35,6 +29,7 @@
     <button class="tab-btn" data-tab="fraud">Fraud</button>
     <button class="tab-btn" data-tab="subscriptions">Subscriptions</button>
     <button class="tab-btn" data-tab="split">Split Bill</button>
+    <button class="tab-btn" data-tab="groups">Groups</button>
   </nav>
 
   <main>
@@ -368,6 +363,38 @@
 
     <!-- ==================== SPLIT BILL ==================== -->
     <section class="panel" id="panel-split">
+
+      <div class="card" id="voice-split-card">
+        <h2>Speak your split <span class="badge info" id="voice-support-badge">checking&hellip;</span></h2>
+        <p class="hint">
+          Say something like <em>"I paid 500 for dinner with Priya and Rohan"</em> — the
+          browser transcribes it locally (Web Speech API, Chrome only), then a free
+          rule-based parser (no LLM, no API key — see docs/adr/0012-bill-splitting.md
+          Decision 2) turns it into a draft below. Nothing is created until you review
+          and press "Create split" in the form.
+        </p>
+        <div class="row" style="align-items:flex-end">
+          <div class="field" style="flex:2">
+            <label for="voice-speaker">You are</label>
+            <select id="voice-speaker"></select>
+          </div>
+          <button class="btn secondary" id="btn-voice-start" type="button">🎤 Start speaking</button>
+        </div>
+        <p class="hint" id="voice-transcript"></p>
+        <p class="hint" id="voice-note"></p>
+        <details id="voice-type-fallback">
+          <summary class="hint">Prefer typing? Type the same sentence instead</summary>
+          <div class="row" style="align-items:flex-end">
+            <div class="field" style="flex:3">
+              <label for="voice-typed">Type it instead</label>
+              <input id="voice-typed" type="text" maxlength="2000"
+                     placeholder="I paid 500 for dinner with Priya and Rohan">
+            </div>
+            <button class="btn secondary" id="btn-voice-typed" type="button">Parse text</button>
+          </div>
+        </details>
+      </div>
+
       <div class="grid">
         <div class="card">
           <h2>New split</h2>
@@ -375,6 +402,12 @@
             <div class="field">
               <label for="split-payer">Who paid</label>
               <select id="split-payer" required></select>
+            </div>
+            <div class="field">
+              <label for="split-group">Group (optional)</label>
+              <select id="split-group">
+                <option value="">No group — standalone split</option>
+              </select>
             </div>
             <div class="field">
               <label for="split-description">Description</label>
@@ -392,8 +425,12 @@
             </div>
             <div class="field">
               <label>Split between</label>
+              <div class="contact-search">
+                <input type="text" id="split-contact-search" placeholder="Search contacts by name to add…" autocomplete="off" />
+                <div class="contact-results" id="split-contact-results" hidden></div>
+              </div>
               <div id="split-participants" class="table-wrap"></div>
-              <p class="hint">Pick who's in on this split — pulled from your accounts.</p>
+              <p class="hint">Search above, or pick from the full list — pulled from your accounts.</p>
             </div>
             <div class="field">
               <label for="split-narrative">Describe who had what (optional)</label>
@@ -416,6 +453,59 @@
             <span class="section-actions"><button class="btn secondary small" data-refresh="split">Refresh</button></span>
           </h2>
           <div id="splits-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== GROUPS ==================== -->
+    <section class="panel" id="panel-groups">
+      <div class="grid">
+        <div class="card">
+          <h2>New group</h2>
+          <form id="form-group">
+            <div class="field">
+              <label for="group-name">Group name</label>
+              <input type="text" id="group-name" placeholder="Goa trip" required />
+            </div>
+            <div class="field">
+              <label>Members</label>
+              <div class="contact-search">
+                <input type="text" id="group-contact-search" placeholder="Search contacts by name to add…" autocomplete="off" />
+                <div class="contact-results" id="group-contact-results" hidden></div>
+              </div>
+              <div id="group-members-picked" class="table-wrap"></div>
+              <p class="hint">Search and add at least one member.</p>
+            </div>
+            <button class="btn" type="submit">Create group</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h2>Groups <span class="count" id="groups-count">0</span>
+            <span class="section-actions"><button class="btn secondary small" data-refresh="groups">Refresh</button></span>
+          </h2>
+          <div id="groups-list"></div>
+        </div>
+      </div>
+
+      <div class="card" id="group-detail-card" hidden>
+        <h2 id="group-detail-title">Group</h2>
+        <div class="stat-row" id="group-balances"></div>
+        <h3 style="margin:16px 0 8px;font-size:12.5px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.04em">
+          Smart settlement — fewest transfers that settle everyone
+        </h3>
+        <p class="hint">
+          Nets every member's position across the group's splits first (someone owed
+          500 who also owes 500 elsewhere cancels out entirely), then pairs the
+          largest remaining debtor with the largest remaining creditor, repeatedly —
+          see app/domain/settlement.py for the algorithm and why greedy, not exhaustive
+          search, is the right call here.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Owes</th><th></th><th>Owed to</th><th class="num">Amount</th><th>Action</th></tr></thead>
+            <tbody id="group-settlement-body"><tr class="empty-row"><td colspan="5">Everyone's settled up</td></tr></tbody>
+          </table>
         </div>
       </div>
     </section>

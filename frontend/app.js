@@ -203,6 +203,15 @@ function fillAccountDropdowns() {
     if (cashOnly.some((a) => a.id === prev)) sel.value = prev;
   }
 
+  // "You are" for the voice split — no login (ADR 0007 Decision 4), so the
+  // UI has to ask which account "I" resolves to. Own <select>, not folded
+  // into the loop above: it has no "no cash accounts yet" placeholder value
+  // that would make sense to send as speaker_account_id.
+  const speakerSel = $("#voice-speaker");
+  const prevSpeaker = speakerSel.value;
+  speakerSel.innerHTML = cashOnly.map(opt).join("");
+  if (cashOnly.some((a) => a.id === prevSpeaker)) speakerSel.value = prevSpeaker;
+
   renderSplitParticipants(cashOnly);
 }
 
@@ -809,6 +818,7 @@ $("#form-split").addEventListener("submit", async (e) => {
         total_minor: totalMinor,
         currency: $("#split-currency").value.trim().toUpperCase(),
         shares,
+        group_id: $("#split-group").value || undefined,
       },
     });
     toast("Split created", "success");
@@ -816,7 +826,10 @@ $("#form-split").addEventListener("submit", async (e) => {
     $("#split-currency").value = "INR";
     $("#split-shares").innerHTML = "";
     $("#split-suggestion-note").textContent = "";
+    $("#voice-transcript").textContent = "";
+    $("#voice-note").textContent = "";
     await loadSplits();
+    if (selectedGroupId) await openGroup(selectedGroupId);
   } catch (err) {
     toast(err.message, "error");
   }
@@ -872,6 +885,361 @@ $("#splits-list").addEventListener("click", async (e) => {
   }
 });
 
+// ============================================================================
+// CONTACT SEARCH — reusable: split participants, group members.
+//
+// account IS this system's only concept of "contact" (ADR 0014 Decision 1
+// — no separate user/auth model, see ADR 0007 Decision 4). Searching by
+// name is GET /accounts?q=..., a case-insensitive substring match on
+// owner_id, capped server-side at 20 results.
+// ============================================================================
+
+function attachContactSearch(inputEl, resultsEl, { exclude = () => false, onSelect }) {
+  let debounceTimer;
+  let lastResults = [];
+
+  function hideResults() {
+    resultsEl.hidden = true;
+    resultsEl.innerHTML = "";
+  }
+
+  inputEl.addEventListener("input", () => {
+    clearTimeout(debounceTimer);
+    const q = inputEl.value.trim();
+    if (!q) { hideResults(); return; }
+    debounceTimer = setTimeout(async () => {
+      try {
+        const matches = await api("GET", "/accounts", { query: { q } });
+        lastResults = matches.filter((a) => !isPositionAccount(a) && !exclude(a));
+        resultsEl.innerHTML = lastResults.length
+          ? lastResults.map((a) => `
+              <div class="contact-result" data-contact-id="${a.id}">
+                <strong>${a.owner_id}</strong>
+                <span class="hint">${a.name} &middot; ${a.currency}</span>
+              </div>
+            `).join("")
+          : `<div class="contact-result empty">No matching contacts</div>`;
+        resultsEl.hidden = false;
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    }, 250);
+  });
+
+  resultsEl.addEventListener("click", (e) => {
+    const row = e.target.closest("[data-contact-id]");
+    if (!row) return;
+    const account = lastResults.find((a) => a.id === row.dataset.contactId);
+    if (!account) return;
+    onSelect(account);
+    inputEl.value = "";
+    hideResults();
+  });
+
+  document.addEventListener("click", (e) => {
+    if (e.target !== inputEl && !resultsEl.contains(e.target)) hideResults();
+  });
+}
+
+// Picking a contact here checks them in the EXISTING checkbox list (same
+// splitParticipantNames state that list already tracks) rather than being a
+// second, parallel selection mechanism the submit handler would also have
+// to know about.
+attachContactSearch($("#split-contact-search"), $("#split-contact-results"), {
+  exclude: (a) => splitParticipantNames[a.id] !== undefined,
+  onSelect: (account) => {
+    splitParticipantNames[account.id] = account.owner_id;
+    renderSplitParticipants(accounts.filter((a) => !isPositionAccount(a)));
+  },
+});
+
+// ============================================================================
+// GROUPS — see docs/adr/0014-groups-and-smart-settlement.md
+// ============================================================================
+
+let groups = [];
+let selectedGroupId = null;
+let groupMembersPicked = {}; // account_id -> owner_id, for the new-group form only
+
+function renderGroupMembersPicked() {
+  const box = $("#group-members-picked");
+  const ids = Object.keys(groupMembersPicked);
+  box.innerHTML = ids.length
+    ? ids.map((id) => `
+        <span class="picked-chip">${groupMembersPicked[id]}<button type="button" data-remove-member="${id}">&times;</button></span>
+      `).join("")
+    : `<p class="hint">No members added yet.</p>`;
+}
+
+$("#group-members-picked").addEventListener("click", (e) => {
+  const id = e.target.dataset.removeMember;
+  if (!id) return;
+  delete groupMembersPicked[id];
+  renderGroupMembersPicked();
+});
+
+attachContactSearch($("#group-contact-search"), $("#group-contact-results"), {
+  exclude: (a) => groupMembersPicked[a.id] !== undefined,
+  onSelect: (account) => {
+    groupMembersPicked[account.id] = account.owner_id;
+    renderGroupMembersPicked();
+  },
+});
+
+$("#form-group").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const memberIds = Object.keys(groupMembersPicked);
+  if (!memberIds.length) { toast("Add at least one member", "error"); return; }
+  try {
+    await api("POST", "/groups", {
+      body: { name: $("#group-name").value.trim(), member_account_ids: memberIds },
+    });
+    toast("Group created", "success");
+    $("#form-group").reset();
+    groupMembersPicked = {};
+    renderGroupMembersPicked();
+    await loadGroups();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+async function loadGroups() {
+  groups = await api("GET", "/groups");
+  renderGroups();
+  fillGroupDropdown();
+}
+
+function renderGroups() {
+  $("#groups-count").textContent = groups.length;
+  const list = $("#groups-list");
+  list.innerHTML = groups.length
+    ? groups.map((g) => `
+        <div class="split-card" data-open-group="${g.id}" style="cursor:pointer">
+          <div class="split-header">
+            <span class="desc">${g.name}</span>
+            <span class="hint">${g.member_account_ids.length} member${g.member_account_ids.length === 1 ? "" : "s"}</span>
+          </div>
+          <p class="hint">${g.member_account_ids.map(accountLabel).join(", ")}</p>
+        </div>
+      `).join("")
+    : `<p class="hint">No groups yet — create one on the left</p>`;
+}
+
+$("#groups-list").addEventListener("click", (e) => {
+  const id = e.target.closest("[data-open-group]")?.dataset.openGroup;
+  if (id) openGroup(id);
+});
+
+function fillGroupDropdown() {
+  const select = $("#split-group");
+  const prev = select.value;
+  select.innerHTML = `<option value="">No group — standalone split</option>` +
+    groups.map((g) => `<option value="${g.id}">${g.name}</option>`).join("");
+  if (groups.some((g) => g.id === prev)) select.value = prev;
+}
+
+async function openGroup(groupId) {
+  selectedGroupId = groupId;
+  const group = groups.find((g) => g.id === groupId);
+  if (!group) return;
+  $("#group-detail-card").hidden = false;
+  $("#group-detail-title").textContent = group.name;
+
+  try {
+    const settlement = await api("GET", `/groups/${groupId}/settlement`);
+    renderGroupBalances(group, settlement);
+    renderGroupSettlement(settlement);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function renderGroupBalances(group, settlement) {
+  const box = $("#group-balances");
+  box.innerHTML = group.member_account_ids.map((id) => {
+    const net = settlement.net_balances[id] || 0;
+    const cls = net > 0 ? "pos" : net < 0 ? "neg" : "";
+    const label = net > 0 ? "is owed" : net < 0 ? "owes" : "settled up";
+    return `
+      <div class="stat">
+        <div class="label">${accountLabel(id)}</div>
+        <div class="value ${cls}">${net === 0 ? "—" : money(Math.abs(net))}</div>
+        <div class="hint">${label}</div>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderGroupSettlement(settlement) {
+  const body = $("#group-settlement-body");
+  body.dataset.transfers = JSON.stringify(settlement.transfers);
+  body.innerHTML = settlement.transfers.length
+    ? settlement.transfers.map((t, i) => `
+        <tr>
+          <td>${accountLabel(t.debtor_account_id)}</td>
+          <td>&rarr;</td>
+          <td>${accountLabel(t.creditor_account_id)}</td>
+          <td class="num">${money(t.amount_minor)}</td>
+          <td><button class="btn small" data-settle-transfer="${i}">Settle</button></td>
+        </tr>
+      `).join("")
+    : `<tr class="empty-row"><td colspan="5">Everyone's settled up</td></tr>`;
+}
+
+$("#group-settlement-body").addEventListener("click", async (e) => {
+  const idx = e.target.dataset.settleTransfer;
+  if (idx === undefined) return;
+  const transfers = JSON.parse($("#group-settlement-body").dataset.transfers || "[]");
+  const transfer = transfers[Number(idx)];
+  if (!transfer) return;
+  try {
+    // Dedicated endpoint, not a raw POST /payments — settling a transfer
+    // also has to RECORD that it happened (GroupSettlement), or this exact
+    // debt reappears next time the balance is recomputed from the
+    // still-OWED BillShares underneath it. See app/db/models.py's
+    // GroupSettlement docstring — found by clicking this exact button
+    // during manual testing and watching the number NOT move.
+    const settlement = await api("POST", `/groups/${selectedGroupId}/settle`, {
+      idempotencyKey: newIdempotencyKey(),
+      body: {
+        debtor_account_id: transfer.debtor_account_id,
+        creditor_account_id: transfer.creditor_account_id,
+        amount_minor: transfer.amount_minor,
+      },
+    });
+    toast("Settled", "success");
+    const group = groups.find((g) => g.id === selectedGroupId);
+    renderGroupBalances(group, settlement);
+    renderGroupSettlement(settlement);
+    await Promise.all([loadAccounts(), loadPayments()]);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+// ============================================================================
+// VOICE SPLIT — Web Speech API (free, browser-native, Chrome) transcribes;
+// the free rule-based parser (app/services/bill_split_ai.py::parse_voice_split,
+// same "no paid API" philosophy as ADR 0012 Decision 2) turns the transcript
+// into a draft. Nothing is created here — it only PRE-FILLS the existing
+// "New split" form, so the review/edit/submit path is the one that already
+// exists, not a second one to keep in sync with it.
+//
+// Typed fallback: browsers without the Web Speech API (Firefox, Safari)
+// still get the full feature by typing the same sentence — the backend
+// never distinguishes spoken from typed text, so this is the same one code
+// path (applyVoiceTranscript) either way, not a second parser to maintain.
+// ============================================================================
+
+const SpeechRecognitionImpl = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+if (!SpeechRecognitionImpl) {
+  $("#voice-support-badge").textContent = "unsupported";
+  $("#voice-support-badge").className = "badge warn";
+  $("#btn-voice-start").disabled = true;
+  $("#btn-voice-start").title = "Your browser doesn't support the Web Speech API — try Chrome, or type your split below instead.";
+  // The typed fallback goes through the exact same /bill-splits/parse-voice
+  // endpoint (it can't tell spoken text from typed text — see
+  // app/api/bill_split_routes.py's parse_voice docstring), so a browser
+  // without speech recognition still gets the full feature, not a dead end.
+  $("#voice-type-fallback").open = true;
+} else {
+  $("#voice-support-badge").textContent = "ready";
+  $("#voice-support-badge").className = "badge ok";
+}
+
+$("#btn-voice-start").addEventListener("click", () => {
+  if (!SpeechRecognitionImpl) return;
+  const speakerId = $("#voice-speaker").value;
+  if (!speakerId) { toast("Create an account first", "error"); return; }
+
+  const recognizer = new SpeechRecognitionImpl();
+  recognizer.lang = "en-US";
+  // Interim results so the transcript fills in live while speaking, rather
+  // than the box sitting empty until the whole sentence is done — the same
+  // "review, don't wait" feedback everything else in this card provides.
+  recognizer.interimResults = true;
+  recognizer.maxAlternatives = 1;
+
+  const btn = $("#btn-voice-start");
+  btn.disabled = true;
+  btn.textContent = "🎙️ Listening…";
+  $("#voice-transcript").textContent = "";
+  $("#voice-note").textContent = "";
+
+  recognizer.onresult = (event) => {
+    const result = event.results[event.results.length - 1];
+    const transcript = result[0].transcript;
+    // Ellipsis marks it as still-in-progress; only a final result is sent
+    // to the parser, so a half-said sentence never produces a bad draft.
+    $("#voice-transcript").textContent = result.isFinal ? `"${transcript}"` : `"${transcript}"…`;
+    if (result.isFinal) applyVoiceTranscript(transcript);
+  };
+  recognizer.onerror = (event) => toast(`Voice input error: ${event.error}`, "error");
+  recognizer.onend = () => {
+    btn.disabled = false;
+    btn.textContent = "🎤 Start speaking";
+  };
+
+  recognizer.start();
+});
+
+$("#btn-voice-typed").addEventListener("click", () => {
+  const text = $("#voice-typed").value.trim();
+  if (!text) { toast("Type something first", "error"); return; }
+  if (!$("#voice-speaker").value) { toast("Create an account first", "error"); return; }
+  $("#voice-transcript").textContent = `"${text}"`;
+  $("#voice-note").textContent = "";
+  applyVoiceTranscript(text);
+});
+
+$("#voice-typed").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    $("#btn-voice-typed").click();
+  }
+});
+
+async function applyVoiceTranscript(transcript) {
+  const speakerId = $("#voice-speaker").value;
+  const speaker = accounts.find((a) => a.id === speakerId);
+  if (!speaker) return;
+
+  // Every OTHER cash account is a candidate the utterance's names get
+  // matched against — same "account is the contact" model the search box
+  // above uses, just matched against everyone instead of a typed query.
+  const contacts = accounts
+    .filter((a) => !isPositionAccount(a) && a.id !== speakerId)
+    .map((a) => ({ account_id: a.id, name: a.owner_id }));
+
+  try {
+    const parsed = await api("POST", "/bill-splits/parse-voice", {
+      body: {
+        utterance: transcript,
+        speaker_account_id: speakerId,
+        speaker_name: speaker.owner_id,
+        contacts,
+      },
+    });
+    $("#voice-note").textContent = parsed.note;
+
+    if (parsed.payer_account_id) $("#split-payer").value = parsed.payer_account_id;
+    if (parsed.total_minor) $("#split-total").value = parsed.total_minor;
+    $("#split-narrative").value = transcript;
+
+    for (const accountId of parsed.participant_account_ids) {
+      const account = accounts.find((a) => a.id === accountId);
+      if (account) splitParticipantNames[accountId] = account.owner_id;
+    }
+    renderSplitParticipants(accounts.filter((a) => !isPositionAccount(a)));
+
+    toast("Draft filled in below — review before creating", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
 // --- manual refresh buttons -------------------------------------------------
 
 $$("[data-refresh]").forEach((btn) => {
@@ -884,6 +1252,10 @@ $$("[data-refresh]").forEach((btn) => {
       if (target === "fraud") await loadFraud();
       if (target === "subscriptions") await loadSubscriptions();
       if (target === "split") await loadSplits();
+      if (target === "groups") {
+        await loadGroups();
+        if (selectedGroupId) await openGroup(selectedGroupId);
+      }
       toast("Refreshed", "success");
     } catch (err) {
       toast(err.message, "error");
@@ -904,7 +1276,7 @@ async function boot() {
     await loadAccounts();
     await Promise.all([
       loadPayments(), loadInstruments(),
-      loadFraud(), loadSubscriptions(), loadSplits(),
+      loadFraud(), loadSubscriptions(), loadSplits(), loadGroups(),
     ]);
   } catch (err) {
     toast(`Could not load initial data: ${err.message}`, "error");
