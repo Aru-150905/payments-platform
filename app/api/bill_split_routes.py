@@ -49,6 +49,10 @@ class BillSplitIn(BaseModel):
     total_minor: int = Field(gt=0)
     currency: str = Field(default="INR", pattern=r"^[A-Z]{3}$")
     shares: list[ShareIn] = Field(min_length=1)
+    # Optional — see docs/adr/0014-groups-and-smart-settlement.md. A split
+    # has never required a group and still doesn't; this only opts it into
+    # that group's net-balance/settlement calculation.
+    group_id: uuid.UUID | None = None
 
 
 class BillShareOut(BaseModel):
@@ -72,6 +76,7 @@ class BillSplitOut(BaseModel):
     description: str
     total_minor: int
     currency: str
+    group_id: uuid.UUID | None
     shares: list[BillShareOut]
 
     @classmethod
@@ -79,8 +84,25 @@ class BillSplitOut(BaseModel):
         return cls(
             id=split.id, payer_account_id=split.payer_account_id,
             description=split.description, total_minor=split.total_minor,
-            currency=split.currency, shares=[BillShareOut.of(s) for s in shares],
+            currency=split.currency, group_id=split.group_id,
+            shares=[BillShareOut.of(s) for s in shares],
         )
+
+
+class VoiceSplitIn(BaseModel):
+    # What the browser's speech-to-text produced (or what was typed instead
+    # — the endpoint doesn't care which, it only ever sees text).
+    utterance: str = Field(max_length=2000)
+    speaker_account_id: uuid.UUID
+    speaker_name: str = Field(max_length=64)
+    contacts: list[ParticipantIn] = Field(default_factory=list)
+
+
+class VoiceSplitOut(BaseModel):
+    payer_account_id: uuid.UUID | None
+    total_minor: int | None
+    participant_account_ids: list[uuid.UUID]
+    note: str
 
 
 # --------------------------------------------------------------------------
@@ -108,6 +130,33 @@ async def suggest_split(body: SuggestSplitIn):
     )
 
 
+@router.post("/bill-splits/parse-voice", response_model=VoiceSplitOut)
+async def parse_voice(body: VoiceSplitIn):
+    """
+    Read-only, same "suggestion, not a requirement" contract as
+    /bill-splits/suggest — turns whatever the browser's Web Speech API
+    transcribed (or plain typed text; this endpoint can't tell the
+    difference and doesn't need to) into a draft payer/total/participant
+    set for the frontend to show and let the user fix before anything is
+    created. See app/services/bill_split_ai.py::parse_voice_split() for why
+    the payer resolution is the one thing this doesn't silently guess at.
+    """
+    speaker = bill_split_ai.Participant(
+        account_id=str(body.speaker_account_id), name=body.speaker_name
+    )
+    contacts = [
+        bill_split_ai.Participant(account_id=str(c.account_id), name=c.name)
+        for c in body.contacts
+    ]
+    result = bill_split_ai.parse_voice_split(body.utterance, speaker, contacts)
+    return VoiceSplitOut(
+        payer_account_id=uuid.UUID(result.payer.account_id) if result.payer else None,
+        total_minor=result.total_minor,
+        participant_account_ids=[uuid.UUID(p.account_id) for p in result.participants],
+        note=result.note,
+    )
+
+
 @router.post("/bill-splits", response_model=BillSplitOut, status_code=201)
 async def create_bill_split(
     body: BillSplitIn,
@@ -124,6 +173,7 @@ async def create_bill_split(
                 total_minor=body.total_minor,
                 currency=body.currency,
                 shares={s.account_id: s.share_minor for s in body.shares},
+                group_id=body.group_id,
             )
     except IntegrityError:
         existing = (
@@ -148,13 +198,20 @@ async def list_bill_splits(session: AsyncSession = Depends(get_session)):
             select(BillSplit).order_by(BillSplit.created_at.desc()).limit(200)
         )
     ).scalars().all()
-    out = []
-    for split in rows:
-        shares = (
-            await session.execute(select(BillShare).where(BillShare.bill_split_id == split.id))
+
+    # One query for all shares, not one per split (that was N+1 — up to 201
+    # round trips for a 200-row page). bill_split_id is already indexed
+    # (see app/db/models.py), so this is a single indexed IN-list scan.
+    split_ids = [split.id for split in rows]
+    shares_by_split: dict[uuid.UUID, list[BillShare]] = {sid: [] for sid in split_ids}
+    if split_ids:
+        all_shares = (
+            await session.execute(select(BillShare).where(BillShare.bill_split_id.in_(split_ids)))
         ).scalars().all()
-        out.append(BillSplitOut.of(split, list(shares)))
-    return out
+        for share in all_shares:
+            shares_by_split[share.bill_split_id].append(share)
+
+    return [BillSplitOut.of(split, shares_by_split[split.id]) for split in rows]
 
 
 @router.post("/bill-splits/shares/{share_id}/settle", response_model=BillShareOut)

@@ -22,7 +22,28 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-_NUMBER = re.compile(r"\d+(?:\.\d{1,2})?")
+_NUMBER = re.compile(r"[$₹]?\s?\d[\d,]*(?:\.\d{1,2})?")
+
+
+def _to_minor(raw: str) -> int:
+    """
+    Turn one _NUMBER match ("$1,200.50", "₹500", "300") into minor units.
+    Stripping the currency symbol and thousands commas here (rather than in
+    _NUMBER itself) keeps the regex responsible only for finding numbers,
+    not for parsing them — the typed-text fallback (frontend/app.js) is the
+    reason this needs to tolerate "$"/"₹"/"," at all, since spoken amounts
+    transcribe as plain digits but typed ones don't.
+    """
+    cleaned = raw.replace(",", "").replace("$", "").replace("₹", "").strip()
+    return round(float(cleaned) * 100)
+
+
+# "total 700" or "total of/was/is/came to 700" (said before or after the
+# itemized amounts) — see parse_voice_split's use of these below.
+_TOTAL_WITH_NUMBER = re.compile(
+    rf"\btotal(?:\s+(?:of|was|is|came\s+to))?\s+({_NUMBER.pattern})", re.IGNORECASE
+)
+_NUMBER_WITH_TOTAL = re.compile(rf"({_NUMBER.pattern})\s+total\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -32,6 +53,128 @@ class Participant:
     # the account's owner_id, since a real conversation says "Alice," not a
     # UUID or a database key.
     name: str
+
+
+@dataclass(frozen=True)
+class ParsedVoiceSplit:
+    """
+    What one spoken (or typed) sentence like "I paid 500 for dinner with
+    Alice and Bob" resolves to, BEFORE suggest_split() decides who owes what
+    within it. Two separate parsing jobs on purpose: this one answers "who's
+    even in this split, and what's the total," the existing suggest_split()
+    answers "given that total and those people, who owes how much" — the
+    same "amount ≠ who owes what" division ADR 0012 already draws between a
+    BillSplit's total and its shares.
+    """
+    payer: Participant | None
+    total_minor: int | None
+    participants: list[Participant]  # excludes the payer; see parse_voice_split's note
+    note: str
+
+
+# "<name> paid" or "I paid" — the ONE piece of structure this parser insists
+# on, because everything else (who else is in it, the total) can fall back
+# to "ask the user to fix it in the review step" but the payer can't: every
+# BillSplit needs exactly one, and guessing wrong here means creating a
+# split against the wrong person's money, which is not the kind of mistake
+# a "suggestion, not a requirement" review step should be relied on to catch
+# after the fact.
+#
+# Three shapes, tried in this order:
+#   1. "I already paid" / "Alice actually paid" — a filler adverb between
+#      the subject and "paid". Checked FIRST and separately, because the
+#      plain pattern below (#3) would otherwise greedily capture the filler
+#      word itself as the payer's name (group(1) = "already") instead of
+#      "I" — a real mis-parse, not a hypothetical one, since people say
+#      "already"/"just" before "paid" constantly and this is a voice
+#      feature.
+#   2. "paid by Alice" / "paid by me" — passive voice, common in speech
+#      ("it was paid by Alice") even though nothing before "paid" names the
+#      subject.
+#   3. "Alice paid" / "I paid" — the plain adjacent case, checked last since
+#      it's the most permissive and would shadow #1 above if tried first.
+_FILLER_WORD = (
+    r"(?:already|just|actually|also|personally|initially|finally|really|"
+    r"definitely|totally)"
+)
+_PAID_PATTERNS = [
+    re.compile(rf"\b(i|[a-z]+)\s+{_FILLER_WORD}\s+paid\b", re.IGNORECASE),
+    re.compile(r"\bpaid\s+by\s+(me|[a-z]+)\b", re.IGNORECASE),
+    re.compile(r"\b(i|[a-z]+)\s+paid\b", re.IGNORECASE),
+]
+
+
+def parse_voice_split(
+    utterance: str, speaker: Participant, contacts: list[Participant]
+) -> ParsedVoiceSplit:
+    """
+    `speaker` is whoever the UI has selected as "me" — this system has no
+    login (ADR 0007 Decision 4), so "I paid" can't resolve itself the way it
+    would in an app with a signed-in user; the caller supplies who "I" means.
+    `contacts` is the searchable roster (typically: everyone the speaker has
+    split with before, plus anyone matched by the name search — see
+    app/api/routes.py's account search endpoint) the utterance's OTHER names
+    get matched against.
+
+    Never raises: an utterance that doesn't parse cleanly returns whatever
+    it could figure out (possibly `payer=None`, `total_minor=None`, an empty
+    `participants` list) with a `note` explaining what's missing, so the
+    frontend can show a draft for the user to fix rather than a dead end —
+    same philosophy as suggest_split()'s equal_fallback.
+    """
+    notes: list[str] = []
+
+    payer: Participant | None = None
+    who: str | None = None
+    for pattern in _PAID_PATTERNS:
+        match = pattern.search(utterance)
+        if match:
+            who = match.group(1).lower()
+            break
+    if who is not None:
+        if who in ("i", "me"):
+            payer = speaker
+        else:
+            payer = next((c for c in contacts if c.name.lower() == who), None)
+            if payer is None:
+                notes.append(
+                    f'heard "{who} paid" but no contact named "{who}" is in your search results'
+                )
+    else:
+        notes.append('couldn\'t find who paid (try starting with "I paid..." or "<name> paid...")')
+
+    # A number next to the word "total" beats the first number in the
+    # utterance — "I paid 500 for pizza and 200 for drinks with Alice and
+    # Bob, total 700" should draft 700, not 500, when the speaker states
+    # itemized amounts before the total. Falls back to "first number found"
+    # (the common single-amount case) when no such keyword is present.
+    total_match = _TOTAL_WITH_NUMBER.search(utterance) or _NUMBER_WITH_TOTAL.search(utterance)
+    if total_match:
+        total_minor = _to_minor(total_match.group(1))
+    else:
+        numbers = _NUMBER.findall(utterance)
+        total_minor = _to_minor(numbers[0]) if numbers else None
+    if total_minor is None:
+        notes.append("couldn't find an amount")
+
+    # Everyone from `contacts` whose name is actually said in the utterance,
+    # payer excluded — "I paid 500 for dinner with Alice and Bob" should
+    # produce participants [Alice, Bob], not [speaker, Alice, Bob], since
+    # the payer's own share is a normal part of suggest_split()'s equal
+    # split, not something named twice.
+    payer_account_id = payer.account_id if payer else None
+    participants = [
+        c for c in contacts
+        if c.account_id != payer_account_id
+        and re.search(rf"\b{re.escape(c.name.lower())}\b", utterance.lower())
+    ]
+    if not participants:
+        notes.append("didn't catch who else was in the split — add people below")
+
+    note = "; ".join(notes) if notes else "Parsed from speech — review before creating."
+    return ParsedVoiceSplit(
+        payer=payer, total_minor=total_minor, participants=participants, note=note
+    )
 
 
 @dataclass(frozen=True)
@@ -94,7 +237,7 @@ def _clause_amount_minor(clause: str) -> int | None:
     # convention a human would type in conversation — converted to minor
     # units here so everything past this function is BIGINT paise, per
     # CLAUDE.md's money rule.
-    return round(sum(float(n) for n in numbers) * 100)
+    return sum(_to_minor(n) for n in numbers)
 
 
 def suggest_split(

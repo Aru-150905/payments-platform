@@ -681,6 +681,87 @@ class Subscription(Base):
 
 
 # --------------------------------------------------------------------------
+# Split groups — see docs/adr/0014-groups-and-smart-settlement.md
+#
+# A group has no owner/admin distinction and no invite flow — it's a named
+# list of existing accounts, nothing more. See the ADR for why "account" is
+# also this system's only concept of "person"/"contact": there is no
+# separate user/auth model to be a member of a group (ADR 0007 Decision 4
+# already made that call for the whole platform, not just here).
+# --------------------------------------------------------------------------
+
+class SplitGroup(Base):
+    __tablename__ = "split_groups"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=_uuid
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
+class SplitGroupMember(Base):
+    """
+    Membership is its own row, not a JSON array on SplitGroup, for the same
+    reason BillShare is its own table rather than a column on BillSplit:
+    querying "which groups is this account in" or "is this account already
+    a member" is a WHERE clause and an index, not a JSON scan.
+    """
+    __tablename__ = "split_group_members"
+
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("split_groups.id"), primary_key=True
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id"), primary_key=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class GroupSettlement(Base):
+    """
+    A record that a smart-settlement Transfer (app/domain/settlement.py) was
+    actually paid — WITHOUT trying to point it back at the individual
+    BillShare rows that produced the net balance it settles. That mapping
+    is genuinely N:M (one simplified transfer can net out obligations from
+    several different splits touching several other people), so rather than
+    forcing a many-to-many reconciliation onto BillShare.settled_payment_id
+    (a single FK), a settlement is tracked as its own fact and net balances
+    are computed as raw share obligations MINUS every recorded settlement —
+    see split_groups.group_net_balances(). Found the hard way: the first
+    version of this feature paid a settlement Payment and then immediately
+    recomputed the exact same "still owed" balance from the original,
+    still-OWED BillShares, since nothing had told the balance calculation a
+    payment had already happened.
+    """
+    __tablename__ = "group_settlements"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=_uuid
+    )
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("split_groups.id"), index=True
+    )
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("payments.id")
+    )
+    debtor_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id")
+    )
+    creditor_account_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("accounts.id")
+    )
+    amount_minor: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+# --------------------------------------------------------------------------
 # Bill splitting — see docs/adr/0012-bill-splitting.md
 # --------------------------------------------------------------------------
 
@@ -706,6 +787,13 @@ class BillSplit(Base):
     description: Mapped[str] = mapped_column(String(256))
     total_minor: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(String(3))
+    # Nullable: a split existed as a standalone thing before groups did (ADR
+    # 0012 predates ADR 0014), and still doesn't require one — group_id is
+    # how a split OPTIONALLY feeds into a group's net-balance/settlement
+    # calculation, not a requirement to create one at all.
+    group_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("split_groups.id"), nullable=True, index=True
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True

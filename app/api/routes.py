@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -130,18 +130,32 @@ async def create_account(body: AccountIn, session: AsyncSession = Depends(get_se
 
 @router.get("/accounts", response_model=list[AccountOut])
 async def list_accounts(
-    owner_id: str | None = None, session: AsyncSession = Depends(get_session)
+    owner_id: str | None = None,
+    q: str | None = Query(default=None, max_length=64),
+    session: AsyncSession = Depends(get_session),
 ):
     """
     Read-only, for the frontend's account picker/table — nothing else in
     this codebase needed "every account," only "one account by id," which
     is why this didn't exist before. A single join against Balance instead
     of N+1 calls to ledger.get_balance() per row.
+
+    `q` is also this system's whole "contact search" — see ADR 0014
+    Decision 1 for why owner_id doubles as the only concept of "person"/
+    "contact" this platform has, so searching for a contact by name IS
+    searching accounts.owner_id, no separate directory to keep in sync.
+    Case-insensitive substring match, capped at 20 results — a typeahead
+    doesn't need 500 rows the way the unfiltered list view might.
     """
     query = select(Account, Balance).join(Balance, Balance.account_id == Account.id)
     if owner_id is not None:
         query = query.where(Account.owner_id == owner_id)
-    rows = (await session.execute(query.order_by(Account.created_at.desc()).limit(500))).all()
+    if q is not None:
+        query = query.where(Account.owner_id.ilike(f"%{q}%"))
+    result_limit = 20 if q is not None else 500
+    rows = (
+        await session.execute(query.order_by(Account.created_at.desc()).limit(result_limit))
+    ).all()
     return [
         AccountOut(
             id=a.id, owner_id=a.owner_id, name=a.name,

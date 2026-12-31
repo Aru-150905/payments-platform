@@ -15,7 +15,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import BillShare, BillShareStatus, BillSplit
+from app.db.models import BillShare, BillShareStatus, BillSplit, SplitGroup
 from app.services import payments
 
 
@@ -32,6 +32,7 @@ async def create_bill_split(
     total_minor: int,
     currency: str,
     shares: dict[uuid.UUID, int],
+    group_id: uuid.UUID | None = None,
 ) -> BillSplit:
     """
     `shares` must sum to exactly total_minor — the same "postings sum to
@@ -75,12 +76,22 @@ async def create_bill_split(
             f"account(s) not found: {', '.join(str(m) for m in sorted(missing, key=str))}"
         )
 
+    # Same existence check, same reasoning, for the group link — split_id's
+    # not required to be a MEMBER of the group (this system has no concept
+    # of "expenses only members can add"), only the group itself has to be
+    # real, so a bogus group_id can't reach split_groups.id's foreign key.
+    if group_id is not None:
+        group = await session.get(SplitGroup, group_id)
+        if group is None:
+            raise BillSplitError(f"group {group_id} not found")
+
     split = BillSplit(
         idempotency_key=idempotency_key,
         payer_account_id=payer_account_id,
         description=description,
         total_minor=total_minor,
         currency=currency,
+        group_id=group_id,
     )
     session.add(split)
     await session.flush()

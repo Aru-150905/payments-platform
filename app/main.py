@@ -11,6 +11,7 @@ from starlette.responses import JSONResponse, Response
 
 from app.api.bill_split_routes import router as bill_split_router
 from app.api.fraud_routes import router as fraud_router
+from app.api.group_routes import router as group_router
 from app.api.rate_limit import RateLimitMiddleware, new_limiter
 from app.api.routes import router
 from app.api.subscription_routes import router as subscription_router
@@ -67,6 +68,7 @@ app.include_router(trading_router)
 app.include_router(fraud_router)
 app.include_router(subscription_router)
 app.include_router(bill_split_router)
+app.include_router(group_router)
 
 
 @app.exception_handler(Exception)
