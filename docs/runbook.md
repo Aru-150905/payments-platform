@@ -69,92 +69,80 @@ first (`aws ecs describe-services --cluster <cluster> --services worker` —
 is the task actually running, how many restarts) and its logs
 (CloudWatch Logs group `/ecs/payments-platform-<env>`, log stream prefixed
 `worker`) for exceptions. A worker that's up but not making progress is
-almost always stuck on the same poison message on every poll — see the DLQ
-section immediately below, because right now that's the *only* way a
-stalled consumer manifests.
+almost always **stalled** on a dependency (Postgres, or the broker for the
+DLQ publish): the logs say `consumer stalled, backing off`. Poison messages
+no longer stall a consumer; they are dead-lettered. See the DLQ section
+immediately below.
 
 ---
 
-## The DLQ: current state and what to do when it fills
+## The DLQ: what lands there and how to replay it
 
-**Read this section's first two paragraphs before assuming the DLQ has
-data in it.** `payments.dlq.v1` exists as a topic (`app/events/topics.py`,
-provisioned in both `Makefile`'s `topics` target and
-`infra/terraform/redpanda.tf`), but **nothing in this codebase publishes to
-it yet**. `app/events/consumer.py`'s `drain_once()` catches any exception
-from `handle()`, logs it, and moves on to the next message in the batch —
-its own comment says exactly this: *"M3 routes this to the DLQ after
-bounded retries. For now, log and move on rather than block the partition
-forever on one poison message."* M3 (retries with backoff, DLQ routing,
-a replay CLI) is still open on the roadmap in `CLAUDE.md` as of this
-milestone. This runbook describes both the real, current behavior and the
-intended one, clearly separated, rather than documenting a mechanism that
-doesn't exist yet.
+Design: [ADR 0015](adr/0015-retries-dead-letters-and-replay.md). Both
+consumers (`worker`, the read model, and `fraud`) share one policy, in
+`app/events/dead_letter.py`:
 
-### What actually happens today when a message can't be processed
+| The failure | What the consumer does | Where you see it |
+|---|---|---|
+| The message itself is bad (not JSON, invalid envelope, missing field) | Dead-letters it on the first attempt, commits, moves on | `DeadLetterReceived` alert, `category="permanent"` |
+| The database or the DLQ's broker is unreachable | Retries 4 times, then **stalls**: commits only what it finished, rewinds, backs off 2 s, tries again. Never dead-letters. | `consumer stalled, backing off` in logs; consumer lag rising |
+| Anything else (a bug, a deadlock) | Retries 4 times with jittered backoff (under ~10 s total), then dead-letters it | `DeadLetterReceived`, `category="unknown"`; `kafka_handler_retries_total` |
 
-The worker logs `handler failed offset=<N>` with a full traceback
-(`log.exception` in `drain_once()`), **commits the offset anyway** (commit
-happens unconditionally after the batch, not conditionally on every message
-succeeding), and moves on. Consequences:
+So a dead letter always means "one specific event was skipped by one
+specific consumer group", never "there was an outage". An outage shows up
+as lag, and clears on its own when the dependency comes back.
 
-- The event is **not lost from Kafka** — it's still on
-  `payments.payment.v1` at that offset, for as long as the topic's
-  retention window holds it (7 days, `kafka_topic_retention_hours`).
-- It **is** permanently skipped by this consumer group specifically — the
-  committed offset means `payments-read-model-v1` will never see it again
-  on a normal `run()`, only on a full `rebuild()`.
-- `read_model_payments` is now missing (or stale for) whatever that event
-  would have projected. Nothing surfaces this automatically today — no
-  metric increments, no alert fires. The only current signal is the log
-  line itself.
+### When `DeadLetterReceived` fires
 
-### Detecting it today
+1. **List what's there.** Read-only, commits nothing, safe any time:
 
-```bash
-# CloudWatch Logs Insights, against the worker's log stream:
-fields @timestamp, @message
-| filter @message like /handler failed offset=/
-| sort @timestamp desc
-```
+   ```bash
+   make replay-dlq ARGS="--dry-run"
+   ```
 
-Treat any hit as needing manual investigation: read the traceback, find the
-event (it's still on the topic — use `kafka-console-consumer.sh`/`rpk topic
-consume payments.payment.v1 --offset <N>-<N+1>` to read that exact offset
-locally or against Redpanda Cloud), decide whether it's a genuinely bad
-event (fix the data, or accept the loss) or a bug in `read_model.apply_event`
-(fix the code, then rebuild).
+   Each line shows the consumer group, where the event came from
+   (`topic[partition]@offset`), its `event_id`, the failure class and the
+   error. Against Redpanda Cloud, run the same command with the same
+   `KAFKA_*` environment variables the ECS tasks get (`app/core/config.py`'s
+   `kafka_security_kwargs()`).
 
-### Recovering today: full rebuild, not targeted replay
+2. **Decide which kind it is.**
+   - `permanent` with `original_is_json=false`: garbage on the topic. No
+     service code can produce this (everything goes through the outbox), so
+     find out who wrote to the topic directly. It can't be replayed; the
+     tool reports it as skipped.
+   - `permanent` with a JSON original, or `unknown`: almost always a bug in
+     the handler (`read_model.apply_event`, `fraud.evaluate_payment`) or a
+     payload shape it doesn't expect. Fix and deploy the code first.
 
-There is no way today to replay *just* the one bad offset without also
-reprocessing everything before it. The tool that exists is a full rebuild:
+3. **Replay, once the fix is deployed.**
 
-```bash
-make rebuild-read-model   # or: python -m scripts.rebuild_read_model
-```
+   ```bash
+   make replay-dlq ARGS="--group payments-read-model-v1"   # or --event-id <uuid>
+   ```
 
-This truncates `read_model_payments`, forgets `payments-read-model-v1`'s
-dedup history, and replays `payments.payment.v1` from offset 0
-(`app/events/consumer.py`'s `rebuild()`). **Do not run this while the
-`worker` service has running tasks** — `desired_count` to 0 first
-(`aws ecs update-service --cluster <cluster> --service worker
---desired-count 0`, then back to its original value after), or two
-consumers in the same group will fight over the reset offsets. If the
-underlying bug is in `apply_event` itself, fix and deploy that first, or
-rebuild will just reproduce the same failure at the same offset.
+   Replay calls the failed group's own handler directly, so only that group
+   is affected. It prints `replayed` or `failed again: ...` per event and
+   exits non-zero if anything failed again. Running it twice is harmless:
+   handlers dedup on `event_id`. An older event replayed after a newer one
+   does not move a payment backwards (ADR 0015 Decision 5).
 
-### The intended procedure, once M3 lands
+   Unlike `rebuild-read-model`, replay is safe while the `worker` service is
+   running: it uses no consumer group, so it never takes partitions away
+   from the live consumer.
 
-`drain_once()` gets bounded retries, then a publish to `payments.dlq.v1`
-(envelope plus original topic/partition/offset and the error) instead of a
-silent commit-and-skip. At that point "the DLQ fills" becomes a real,
-observable condition (consumer lag on `payments.dlq.v1` itself, or a
-count-based alert on messages landing there), and replay becomes targeted:
-a small consumer that reads `payments.dlq.v1` and republishes each message
-back to its original topic, letting the normal consumer group reprocess it
-in offset order rather than requiring a full rebuild. Until that lands, the
-procedure above is the real one.
+4. **Mind the clock.** The DLQ topic keeps records for 7 days, like the main
+   topic. A dead letter not replayed within that window is gone; a full
+   `rebuild-read-model` still recovers the read model as long as the
+   original event is within *its* topic's retention.
+
+### When the consumer is stalled instead
+
+Logs show `consumer stalled, backing off` every couple of seconds and lag
+climbs. Nothing is being skipped, and nothing needs replaying. Fix the
+dependency (Postgres reachability, or the broker if it's the DLQ publish
+that failed) and the consumer resumes from the first event it hadn't
+finished.
 
 ---
 
@@ -235,7 +223,8 @@ file loaded.
 | `HighHttpLatencyP95` | p95 of `http_request_duration_seconds` >1s, sustained 5m | Requests are slow — likely DB contention or CPU starvation, *not* Kafka (the api never calls Kafka directly, ADR 0002) | Postgres connection pool metrics/slow query log; api task CPU in ECS; whether api's autoscaling (`ecs.tf`) has actually scaled out |
 | `KafkaCircuitBreakerOpen` | `kafka_circuit_breaker_state{component="relay_producer"} == 2` | The relay's producer breaker has tripped after 5 consecutive publish failures (ADR 0007 Decision 2) — it stops trying to reach Kafka for `recovery_timeout_s` (30s) at a time | Is Redpanda Cloud reachable/up (its own status page); relay logs for the underlying connection error; outbox row count growing (`SELECT count(*) FROM outbox_events WHERE published_at IS NULL`) confirms writes are still succeeding and just queuing, per ADR 0002's design |
 | `KafkaConsumerLagHigh` | worker's group lag >1000, sustained 10m | Falling behind — could be a genuine slowdown or the start of a stall | "Checking consumer lag" above; worker task health/restart count |
-| `KafkaConsumerLagCritical` | worker's group lag >10000, sustained 10m | Very likely dead or stuck on a poison message, not just slow | Same as above, treat as urgent; check for `handler failed offset=` in worker logs — see the DLQ section |
+| `KafkaConsumerLagCritical` | worker's group lag >10000, sustained 10m | Very likely dead or stalled on Postgres, not just slow | Same as above, treat as urgent; check worker logs for `consumer stalled` — see the DLQ section |
+| `DeadLetterReceived` | any increase in `kafka_dead_letters_total` over 5m | A consumer skipped at least one event and wrote it to `payments.dlq.v1` (ADR 0015) | "The DLQ" section above: `make replay-dlq ARGS="--dry-run"`, fix the cause, replay |
 
 None of these check Kafka from the api's own `/health/ready` — that's
 deliberate (`app/main.py`'s own docstring): the outbox is what lets the api
