@@ -105,3 +105,11 @@ state machine and stays what `capture()`/`void()` lock and read.
   projection that accumulated state instead (a running counter, say) would
   double-count on replay and this ADR's "rebuild is free" claim would be
   false.
+
+## Amended by ADR 0015 (2027-01)
+
+"Ordering is Kafka's job" no longer holds absolutely: replaying a dead letter
+can deliver an older event after a newer one for the same payment. The
+projection is still an upsert of the whole row, but it now only overwrites a
+row when the event moves the payment forward along its state machine (or
+repeats its current status). See ADR 0015 Decision 5.

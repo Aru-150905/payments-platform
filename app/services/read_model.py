@@ -25,6 +25,19 @@ from app.events.topics import EventEnvelope
 # module being updated too.
 PROJECTED_EVENT_TYPES = {"payment.authorized", "payment.captured", "payment.voided"}
 
+# For each status an event can carry, which statuses an existing row may be
+# in for the event to overwrite it. This is the payment state machine read
+# backwards: authorized -> captured | voided, and both of those are terminal.
+# Re-applying the same status is allowed, so a redelivered event is still a
+# no-op rewrite rather than an error. See ADR 0015 Decision 5 for why
+# arrival order is no longer trusted: a dead letter replayed late must not
+# move a captured payment back to authorized.
+_MAY_OVERWRITE: dict[str, tuple[str, ...]] = {
+    "authorized": ("authorized",),
+    "captured": ("authorized", "captured"),
+    "voided": ("authorized", "voided"),
+}
+
 
 async def apply_event(session: AsyncSession, event: EventEnvelope) -> None:
     """
@@ -37,10 +50,12 @@ async def apply_event(session: AsyncSession, event: EventEnvelope) -> None:
     "the whole row, freshly, every time" without a read-then-write race
     between two events for the same payment landing in the same batch.
 
-    Ordering is Kafka's job, not this function's: the producer keys every
-    message by aggregate_id (payment id), which guarantees all of one
-    payment's events land in the same partition in send order. This function
-    trusts that and applies whatever payload it's given as the new truth.
+    Ordering is *mostly* Kafka's job: the producer keys every message by
+    aggregate_id (payment id), so one payment's events arrive in send order.
+    The one exception is replay from the dead-letter topic (ADR 0015), which
+    can deliver an older event after a newer one. So an existing row is only
+    overwritten when the event moves the payment forward (or repeats its
+    current status); an older event arriving late changes nothing.
     """
     if event.event_type not in PROJECTED_EVENT_TYPES:
         return
@@ -70,5 +85,8 @@ async def apply_event(session: AsyncSession, event: EventEnvelope) -> None:
             # ORM UPDATEs; this is a Core statement, so it's set explicitly.
             "updated_at": func.now(),
         },
+        # The guard runs inside the same INSERT ... ON CONFLICT statement, so
+        # it is atomic with the write: no read-then-decide race.
+        where=ReadModelPayment.status.in_(_MAY_OVERWRITE[payload["status"]]),
     )
     await session.execute(stmt)
