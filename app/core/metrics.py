@@ -46,6 +46,21 @@ kafka_consumer_lag = Gauge(
     ["topic", "partition", "group"],
 )
 
+kafka_handler_retries_total = Counter(
+    "kafka_handler_retries_total",
+    "Times a consumer re-ran a failed handler for the same message (ADR 0015).",
+    ["group"],
+)
+
+# category is "permanent" (the message itself is bad) or "unknown" (retries
+# ran out). Infrastructure failures never reach the DLQ, so they have no
+# label here — they show up as consumer lag instead.
+kafka_dead_letters_total = Counter(
+    "kafka_dead_letters_total",
+    "Messages a consumer gave up on and published to the dead-letter topic.",
+    ["group", "category"],
+)
+
 _BREAKER_STATE_VALUE = {
     CircuitState.CLOSED: 0,
     CircuitState.HALF_OPEN: 1,

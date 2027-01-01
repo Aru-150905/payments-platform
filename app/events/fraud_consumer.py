@@ -16,7 +16,6 @@ nothing both of them actually need.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import signal
 import uuid
@@ -29,11 +28,16 @@ from app.core import metrics
 from app.core.config import settings
 from app.db.base import SessionLocal
 from app.db.models import ProcessedEvent
+from app.events.dead_letter import ConsumerStalled, DeadLetterPublisher, DeadLetterSink, drain_batch
 from app.events.topics import PAYMENT_EVENTS, EventEnvelope
 from app.services import fraud
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("fraud_consumer")
+
+# Pause after a poll cycle fails for a reason other than a stall (Kafka
+# itself unreachable). Same value and reason as app/events/consumer.py.
+ERROR_BACKOFF_S = 2
 
 
 async def handle(event: EventEnvelope) -> None:
@@ -72,19 +76,16 @@ async def handle(event: EventEnvelope) -> None:
             log.debug("duplicate event %s skipped", event.event_id)
 
 
-async def drain_once(consumer: AIOKafkaConsumer) -> int:
+async def drain_once(consumer: AIOKafkaConsumer, dlq: DeadLetterSink | None = None) -> int:
     """Identical shape to app/events/consumer.py's drain_once() — see there."""
-    batch = await consumer.getmany(timeout_ms=1000, max_records=100)
-    count = 0
-    for _tp, messages in batch.items():
-        for msg in messages:
-            try:
-                await handle(EventEnvelope(**msg.value))
-            except Exception:
-                log.exception("handler failed offset=%s", msg.offset)
-            count += 1
-    if batch:
-        await consumer.commit()
+    sink = dlq if dlq is not None else DeadLetterPublisher()
+    try:
+        count = await drain_batch(
+            consumer, group=settings.fraud_consumer_group, handle=handle, dlq=sink
+        )
+    finally:
+        if dlq is None:
+            await sink.stop()
     await _record_lag(consumer)
     return count
 
@@ -111,7 +112,7 @@ def _new_consumer() -> AIOKafkaConsumer:
         group_id=settings.fraud_consumer_group,
         enable_auto_commit=False,
         auto_offset_reset="earliest",
-        value_deserializer=lambda v: json.loads(v.decode()),
+        # Decoded per message instead; see app/events/consumer.py.
         max_poll_interval_ms=300_000,
         **settings.kafka_security_kwargs(),
     )
@@ -128,10 +129,22 @@ async def run() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stopping.set)
 
+    dlq = DeadLetterPublisher()
     try:
         while not stopping.is_set():
-            await drain_once(consumer)
+            # Same loop as app/events/consumer.py's run(). Before ADR 0015
+            # this had no try/except at all, so one Kafka hiccup killed the
+            # fraud worker outright.
+            try:
+                await drain_once(consumer, dlq)
+            except ConsumerStalled as exc:
+                log.warning("consumer stalled, backing off: %s", exc)
+                await asyncio.sleep(settings.consumer_stall_backoff_s)
+            except Exception:
+                log.exception("poll cycle failed; backing off")
+                await asyncio.sleep(ERROR_BACKOFF_S)
     finally:
+        await dlq.stop()
         await consumer.stop()
         log.info("fraud consumer stopped")
 

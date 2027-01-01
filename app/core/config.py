@@ -73,6 +73,21 @@ class Settings(BaseSettings):
     relay_metrics_port: int = 9101
     consumer_metrics_port: int = 9102
 
+    # --- consumer retries and dead letters — see docs/adr/0015 -------------
+    # Attempts per message, including the first. Kept small on purpose: a
+    # whole batch of retries must finish well inside max_poll_interval_ms
+    # (300 s) or Kafka reassigns the partition mid-batch. Long outages take
+    # the "stall" path instead, which goes back to the poll loop.
+    consumer_max_attempts: int = 4
+    # Exponential backoff with full jitter: attempt n sleeps a random time in
+    # [0, min(cap, base * 2**(n-1))]. Worst case for 4 attempts is well under
+    # 10 s.
+    consumer_retry_base_s: float = 0.2
+    consumer_retry_cap_s: float = 5.0
+    # How long a stalled consumer waits before polling again, when the
+    # database or the DLQ's broker is unreachable.
+    consumer_stall_backoff_s: float = 2.0
+
     # --- fraud detection — see docs/adr/0010-fraud-detection.md ------------
     # Its own consumer group, same reasoning as read_model_consumer_group:
     # two groups on the same topic must never share an id, or Kafka splits
