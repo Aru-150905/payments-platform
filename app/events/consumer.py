@@ -9,7 +9,6 @@ model is built this way and what it costs.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import signal
 import uuid
@@ -23,6 +22,7 @@ from app.core import metrics
 from app.core.config import settings
 from app.db.base import SessionLocal
 from app.db.models import ProcessedEvent
+from app.events.dead_letter import ConsumerStalled, DeadLetterPublisher, DeadLetterSink, drain_batch
 from app.events.topics import PAYMENT_EVENTS, EventEnvelope
 from app.services import read_model
 
@@ -71,7 +71,7 @@ async def handle(event: EventEnvelope) -> None:
             log.debug("duplicate event %s skipped", event.event_id)
 
 
-async def drain_once(consumer: AIOKafkaConsumer) -> int:
+async def drain_once(consumer: AIOKafkaConsumer, dlq: DeadLetterSink | None = None) -> int:
     """
     One getmany + handle-all + commit cycle. Pulled out of run() (the same
     split relay.py makes with its own drain_once()) so rebuild() and tests
@@ -79,21 +79,24 @@ async def drain_once(consumer: AIOKafkaConsumer) -> int:
 
     Returns how many messages were seen in this cycle — 0 means "nothing new
     right now," which is what rebuild() uses to know it has caught up.
+
+    What happens when handle() fails (retry, dead-letter, or stall) is
+    app/events/dead_letter.py's job; see ADR 0015. Raises ConsumerStalled
+    when the database or the DLQ is unreachable, after committing only the
+    messages it finished.
+
+    `dlq` is passed by run(), which keeps one publisher for its lifetime.
+    Callers that don't (rebuild(), the integration tests) get a throwaway
+    one, which only opens a connection if something actually fails.
     """
-    batch = await consumer.getmany(timeout_ms=1000, max_records=100)
-    count = 0
-    for _tp, messages in batch.items():
-        for msg in messages:
-            try:
-                await handle(EventEnvelope(**msg.value))
-            except Exception:
-                # M3 routes this to the DLQ after bounded retries. For now,
-                # log and move on rather than block the partition forever on
-                # one poison message.
-                log.exception("handler failed offset=%s", msg.offset)
-            count += 1
-    if batch:
-        await consumer.commit()
+    sink = dlq if dlq is not None else DeadLetterPublisher()
+    try:
+        count = await drain_batch(
+            consumer, group=settings.read_model_consumer_group, handle=handle, dlq=sink
+        )
+    finally:
+        if dlq is None:
+            await sink.stop()
     # Updated every cycle, not just when the batch was non-empty: an idle
     # topic still needs a fresh lag=0 reading, and a genuinely stuck consumer
     # (never reaching this line) is exactly the case this metric exists to
@@ -132,7 +135,9 @@ def _new_consumer() -> AIOKafkaConsumer:
         group_id=settings.read_model_consumer_group,
         enable_auto_commit=False,
         auto_offset_reset="earliest",
-        value_deserializer=lambda v: json.loads(v.decode()),
+        # No value_deserializer: raw bytes are decoded per message in
+        # dead_letter.decode(), so one non-JSON message becomes one dead
+        # letter instead of an exception out of every getmany() (ADR 0015).
         # Cap how long one poll's worth of records may take before Kafka
         # assumes this consumer is dead and reassigns its partitions. Too low
         # and a slow batch triggers an endless rebalance loop.
@@ -147,6 +152,7 @@ async def run() -> None:
     start_http_server(settings.consumer_metrics_port)
     consumer = _new_consumer()
     await consumer.start()
+    dlq = DeadLetterPublisher()
     log.info("read-model consumer started, group=%s", settings.read_model_consumer_group)
 
     stopping = asyncio.Event()
@@ -159,7 +165,13 @@ async def run() -> None:
             # getmany()'s own timeout_ms inside drain_once() already paces
             # this; an idle topic just means an empty batch every second.
             try:
-                await drain_once(consumer)
+                await drain_once(consumer, dlq)
+            except ConsumerStalled as exc:
+                # The database or the DLQ is down. drain_once() already
+                # rewound to the first unfinished message; wait, then retry
+                # it. Nothing is skipped (ADR 0015 Decision 1).
+                log.warning("consumer stalled, backing off: %s", exc)
+                await asyncio.sleep(settings.consumer_stall_backoff_s)
             except Exception:
                 # Kafka being unreachable must not kill this process: nothing
                 # restarts it locally, and the read model would go stale until
@@ -169,6 +181,7 @@ async def run() -> None:
                 log.exception("poll cycle failed; backing off")
                 await asyncio.sleep(ERROR_BACKOFF_S)
     finally:
+        await dlq.stop()
         await consumer.stop()
         log.info("read-model consumer stopped")
 

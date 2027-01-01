@@ -71,7 +71,7 @@ make demo
 
 - **M1** (done) compose stack, event envelope, producer, consumer
 - **M2** (done) ledger, payment state machine, idempotency, outbox + relay
-- **M3** retries with exponential backoff, DLQ topic, replay CLI, integration
+- **M3** (done) retries with exponential backoff, DLQ topic, replay CLI, integration
   tests against the compose stack
 - **M4** read model projected from the stream, reconciliation job that
   re-derives balances and alarms on drift, `processed_events` retention

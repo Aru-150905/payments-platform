@@ -59,7 +59,7 @@ async def test_worker_keeps_running_after_a_kafka_error(monkeypatch):
     fake = _FakeConsumer()
     calls = 0
 
-    async def drain_once(_consumer):
+    async def drain_once(_consumer, _dlq=None):
         nonlocal calls
         calls += 1
         if calls == 1:

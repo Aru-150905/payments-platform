@@ -81,6 +81,20 @@ groups:
             See docs/runbook.md's "Checking consumer lag" and "Replay"
             sections.
 
+      - alert: DeadLetterReceived
+        # Any dead letter at all is worth a look: each one is an event some
+        # consumer skipped. increase() over 5m fires once per burst instead
+        # of staying on forever after the first one (ADR 0015).
+        expr: sum(increase(kafka_dead_letters_total[5m])) by (group, category) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A consumer dead-lettered an event"
+          description: >-
+            {{ $labels.group }} gave up on at least one event ({{ $labels.category }}).
+            See docs/runbook.md's "The DLQ" section: list with
+            `make replay-dlq ARGS="--dry-run"`, fix the cause, then replay.
+
       - alert: KafkaConsumerLagCritical
         expr: max(kafka_consumer_lag) by (topic, group) > 10000
         for: 10m

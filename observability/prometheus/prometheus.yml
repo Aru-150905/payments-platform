@@ -26,3 +26,11 @@ scrape_configs:
     static_configs:
       # app/core/config.py: settings.consumer_metrics_port
       - targets: ["host.docker.internal:9102"]
+
+  # Added with ADR 0015: without it, the fraud consumer's dead letters
+  # (kafka_dead_letters_total{group="payments-fraud-v1"}) never reach the
+  # DeadLetterReceived alert.
+  - job_name: fraud_consumer
+    static_configs:
+      # app/core/config.py: settings.fraud_consumer_metrics_port
+      - targets: ["host.docker.internal:9103"]

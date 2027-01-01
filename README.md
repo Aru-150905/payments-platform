@@ -22,7 +22,7 @@ ledger. Python, FastAPI, PostgreSQL, Kafka and Redis.
 |---|---|---|
 | M1 | Compose stack, event envelope, producer, consumer | Done |
 | M2 | Double-entry ledger, payment state machine, idempotency, transactional outbox and relay | Done |
-| M3 | Consumer retries with backoff, dead-letter queue, replay tool | **Not built yet**; the `payments.dlq.v1` topic exists but nothing writes to it |
+| M3 | Consumer retries with backoff, dead-letter queue, replay tool | Done, see [ADR 0015](docs/adr/0015-retries-dead-letters-and-replay.md) |
 | M4 | Read model built from the event stream, balance reconciliation, `processed_events` retention | Done |
 | M5 | Redis rate limiter, producer circuit breaker, API key auth, k6 load tests, Prometheus and Grafana | Done |
 | M6 | Trading: instruments, orders, matching engine, trades settling into the ledger | Done |
@@ -67,6 +67,7 @@ Optional extras:
 | `make ui` | Kafka UI at http://localhost:8080, to watch `payments.payment.v1` fill up |
 | `make observability` | Prometheus at http://localhost:9090 and Grafana at http://localhost:3000 |
 | `make reconcile` | Checks stored balances against the ledger |
+| `make replay-dlq` | Lists dead-lettered events and replays them once the cause is fixed (`ARGS="--dry-run"` to only list) |
 | `make load-test` | k6 load test (needs `make api` and k6 installed) |
 
 ## Architecture
@@ -169,8 +170,8 @@ Chrome only; typing the sentence works everywhere.
 
 ## Known gaps
 
-- **Failed events are logged and skipped.** Retries and the dead-letter queue
-  are M3, which isn't built yet.
+- Dead letters are listed and replayed from a CLI (`make replay-dlq`); there is
+  no console page for them.
 - The relay polls every 500 ms when idle instead of using LISTEN/NOTIFY.
 - There is no schema registry; event payloads are free-form JSON.
 - Auth is a single static API key, with no per-user identity or permissions.
