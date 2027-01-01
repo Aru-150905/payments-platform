@@ -16,6 +16,19 @@ ledger. Python, FastAPI, PostgreSQL, Kafka and Redis.
 - **Trading uses the same ledger:** orders match by price, then time, and trades
   settle as ledger entries.
 
+## What it looks like
+
+Screenshots of the local web console (`make web`) after `python -m scripts.seed_demo_data`, which
+loads a small story: three friends top up their wallets, pay a cafe and a bookshop, one payment
+is voided, one friend pays six times in a minute, a Goa trip is split between them, and a small order book trades.
+
+| | |
+|---|---|
+| ![Accounts: every INR balance sums to zero](docs/images/accounts.jpg) | ![Group settlement: four debts become two transfers](docs/images/group-settlement.jpg) |
+| **Accounts.** The INR balances add up to exactly zero: the bank's -15,000.00 funded everyone else. Share positions are ledger accounts too. | **Smart settlement.** Two bill splits leave four debts; netting them first needs only two transfers. |
+| ![Fraud review: velocity rule flags six quick payments](docs/images/fraud-review.jpg) | ![Trading: order book and last price](docs/images/trading.jpg) |
+| **Fraud review.** A separate Kafka consumer flagged rohan's payments for velocity: six in under a minute, over the threshold of five. It holds them for review; it never blocks a payment by itself. | **Trading.** 20 shares offered at 250 and 260; a limit buy and a market buy filled 17 across both price levels, settling cash and shares in the ledger. |
+
 ## Status
 
 | Milestone | What it covers | State |
@@ -57,6 +70,7 @@ Then:
 ```bash
 make demo                      # accounts, payment, idempotent retry, capture, 409
 bash scripts/demo_trading.sh   # instrument, crossing orders, trade settled in the ledger
+python -m scripts.seed_demo_data  # readable demo data for the web console (needs make fraud too)
 ```
 
 Optional extras:
