@@ -1,5 +1,5 @@
 .PHONY: up ui observability down topics migrate seed api worker relay logs demo \
-	rebuild-read-model reconcile retention-purge load-test web fraud scheduler
+	rebuild-read-model replay-dlq reconcile retention-purge load-test web fraud scheduler
 
 up:
 	docker compose up -d
@@ -73,6 +73,13 @@ demo:
 # topic — see ADR 0006's consequences.
 rebuild-read-model:
 	python -m scripts.rebuild_read_model
+
+# Replays dead letters through the handler of the group that failed them
+# (ADR 0015). Pass filters through ARGS, e.g.
+#   make replay-dlq ARGS="--dry-run"
+#   make replay-dlq ARGS="--group payments-read-model-v1"
+replay-dlq:
+	python -m scripts.replay_dlq $(ARGS)
 
 reconcile:
 	python -m scripts.reconcile
