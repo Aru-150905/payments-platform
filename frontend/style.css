@@ -20,10 +20,12 @@
   --text-muted: #8c8f99;
   --text-dim: #5a5d68;
 
-  --accent: #6366f1;
-  --accent-2: #818cf8;
-  --accent-hover: #7477f3;
-  --accent-soft: rgba(99, 102, 241, 0.14);
+  /* Blue, not indigo: a plain, bank-like accent that stays distinct from
+     --ok green and --danger red on the status badges. */
+  --accent: #3b82f6;
+  --accent-2: #60a5fa;
+  --accent-hover: #5592f7;
+  --accent-soft: rgba(59, 130, 246, 0.14);
   --accent-text: #ffffff;
 
   --ok: #22c55e;
@@ -49,10 +51,7 @@ body {
   min-height: 100vh;
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
-  background:
-    radial-gradient(ellipse 70% 45% at 50% 0%, rgba(99, 102, 241, 0.055), transparent),
-    var(--bg);
-  background-attachment: fixed;
+  background: var(--bg);
   color: var(--text);
   font-size: 14px;
   line-height: 1.5;
@@ -93,8 +92,8 @@ body {
   height: 20px;
   margin-right: 9px;
   border-radius: 6px;
-  background: linear-gradient(135deg, var(--accent), #4338ca);
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08) inset, 0 2px 6px -1px rgba(99, 102, 241, 0.5);
+  background: var(--accent);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08) inset;
 }
 
 .topbar h1 .dot {
@@ -345,7 +344,7 @@ textarea { resize: vertical; font-family: inherit; }
   gap: 6px;
   background: var(--accent-soft);
   color: var(--accent-2);
-  border: 1px solid rgba(99, 102, 241, 0.3);
+  border: 1px solid rgba(59, 130, 246, 0.3);
   border-radius: 999px;
   padding: 4px 6px 4px 12px;
   font-size: 12.5px;
