@@ -1,0 +1,9 @@
+# Keeps the commit-pinned GitHub Actions in .github/workflows/ current:
+# Dependabot opens a PR when an action publishes a new release, with the
+# new commit hash and its version in the comment. Monthly, to stay quiet.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
